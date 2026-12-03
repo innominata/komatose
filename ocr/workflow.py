@@ -486,7 +486,9 @@ def _best_enclosing_hole(gray, box, probes, min_area, max_area):
 
     A dark panel border closes at a low threshold and is found first, while the
     lighter balloon outline only closes later. That first hole follows the panel
-    and speed lines. Keep scanning and prefer the tight hole.
+    and speed lines. Keep scanning and prefer the tight hole. A hole only a few
+    percent smaller is the same balloon with lettering merged into its ring at a
+    lighter threshold or after sealing, so keep the cleaner earlier one.
     """
     close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     seal = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -498,7 +500,7 @@ def _best_enclosing_hole(gray, box, probes, min_area, max_area):
             if mask is None or _mask_touches_border(mask) or not _covers_box(mask, box):
                 continue
             area = int(np.count_nonzero(mask))
-            if area < best_area:
+            if area < best_area * .92:
                 best, best_area = mask, area
     return best
 
@@ -625,7 +627,7 @@ def _flood_enclosed(gray, box, points=None):
     return interior
 
 
-def _plausible_interior(mask, box, gray=None):
+def _plausible_interior(mask, box, gray=None, solidity=.92):
     """Reject lettering holes and floods following artwork instead of a balloon.
 
     Test the filled outline, so actual text and screentone inside a balloon
@@ -638,7 +640,7 @@ def _plausible_interior(mask, box, gray=None):
     contour = max(contours, key=cv2.contourArea)
     area = cv2.contourArea(contour)
     hull_area = cv2.contourArea(cv2.convexHull(contour))
-    if area < 64 or area < hull_area * .92:
+    if area < 64 or area < hull_area * solidity:
         return False
     x0, y0 = max(0, int(box[0]*W)), max(0, int(box[1]*H))
     x1, y1 = min(W, int((box[0]+box[2])*W)), min(H, int((box[1]+box[3])*H))
@@ -664,10 +666,49 @@ def _plausible_interior(mask, box, gray=None):
     return True
 
 
+def _trim_tails(mask, box=None):
+    """Cut speech-balloon tails off the interior.
+
+    Opening with a kernel scaled to the balloon removes anything narrower than
+    the kernel. A tail runs deep out of the body from a narrow neck; a corner
+    rounded off a rectangular caption or a shallow bump on a balloon edge does
+    not. Only remove what sticks out deeper than about half the kernel radius,
+    so rectangles keep their corners. A tail points away from the lettering,
+    so a protrusion that reaches into the text box is interior, kept.
+    """
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return mask
+    _x, _y, w, h = cv2.boundingRect(max(contours, key=cv2.contourArea))
+    radius = int(min(w, h) * .12)
+    if radius < 8:
+        return mask
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius * 2 + 1, radius * 2 + 1))
+    body = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    if not body.any():
+        return mask
+    extra = cv2.bitwise_and(mask, cv2.bitwise_not(body))
+    depth = cv2.distanceTransform(cv2.bitwise_not(body), cv2.DIST_L2, 5)
+    n, labels = cv2.connectedComponents((extra > 0).astype(np.uint8))
+    out = mask.copy()
+    H, W = mask.shape
+    inside = np.zeros((H, W), bool)
+    if box is not None:
+        x0, y0 = max(0, int(box[0] * W)), max(0, int(box[1] * H))
+        inside[y0:max(y0, int((box[1] + box[3]) * H)), x0:max(x0, int((box[0] + box[2]) * W))] = True
+    for i in range(1, n):
+        part = labels == i
+        if float(depth[part].max()) > radius * .55 and not (part & inside).any():
+            out[part] = 0
+    return out
+
+
 def geometry_result(mask, req, confidence):
     H, W = mask.shape
     box = req.get('box', [0, 0, 1, 1])
     mask, split = split_interior(mask, box, req.get('neighbors', []))
+    # After the split, so the neck between joined balloons is still there to find.
+    mask = _trim_tails(mask, box)
     poly = polygon(mask, W, H, box=box)
     return {'polygon': poly, 'confidence': min(confidence, .85) if split else confidence,
             'uncertain': split or confidence < .9, 'split': split}
@@ -855,7 +896,9 @@ def geometry(img, req):
         interior = np.zeros((H, W), np.uint8)
         interior[y0:y1, x0:x1] = found
         divided, _ = split_interior(interior, box, neighbors)
-        if not _plausible_interior(divided, box, gray):
+        # A closed ring already proves the enclosure, so a scalloped or burst
+        # balloon may be less convex than a flood is allowed to be.
+        if not _plausible_interior(divided, box, gray, .85 if sealed else .92):
             interior = None
             continue
         from_ring = sealed
@@ -1671,6 +1714,13 @@ def run(req):
     if req['cmd']=='warmup': return warmup(req.get('device','cpu'))
     img = cv2.imread(req['path'])
     if img is None: raise ValueError('Prepared source is missing')
+    if req['cmd']=='upscale':
+        import upscale
+        device = str(req.get('device', 'cpu'))
+        result = upscale.upscale(img, int(req.get('scale', 4)), device)
+        if not cv2.imwrite(req['out'], result): raise ValueError('Upscale write failed')
+        return {'width': int(result.shape[1]), 'height': int(result.shape[0]),
+                'backend': f'{device} · PyTorch' if device != 'cpu' else 'CPU · PyTorch'}
     if req['cmd']=='finish':
         import postprocess
         answer = cv2.imread(req['answer'])
