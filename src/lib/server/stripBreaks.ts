@@ -20,6 +20,7 @@ import { isCreditsPage } from "../credits";
 import { nid } from "./ids";
 import { protectedResliceRanges, type ResliceWork } from "./resliceWork";
 import {
+  ROW_SUMMARY_STRIDE,
   ResliceError,
   bandsFromRowSummary,
   chooseCuts,
@@ -65,7 +66,7 @@ function offsets(imgs: ImageRow[]): StripPage[] {
 
 async function pageSummary(ctx: PageEditCtx, img: ImageRow) {
   const prepared = getDoc<PageData>(`page:${img.id}`, {}).data.prepared;
-  const key = `${ctx.episode.id}:${img.id}:${img.updatedAt}:${img.width}x${img.height}:${prepared ?? img.filename}`;
+  const key = `${ROW_SUMMARY_STRIDE}:${ctx.episode.id}:${img.id}:${img.updatedAt}:${img.width}x${img.height}:${prepared ?? img.filename}`;
   const cached = summaries.get(key);
   if (cached) return cached;
   const raw = prepared ? await readAsset(prepared) :

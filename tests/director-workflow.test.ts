@@ -4188,6 +4188,10 @@ test('saved-only Director leaves ambiguous mapping for manual review without a f
     assert.equal(result.overview.pages[0].state,'unresolved');
     assert.match(result.overview.pages[0].detail,/manual review; no proofreader follow-up was requested/);
     assert.equal(proofreaderRequests.length,start);
+    // The region carries a note so the studio can badge it for manual entry.
+    const note=getDoc<any>(`region:${page.lineId}`,{}).data.directorUnresolved;
+    assert.equal(note?.runId,result.runId);
+    assert.match(note?.message,/saved proofreads only/);
   } finally {respond=normal;}
 });
 

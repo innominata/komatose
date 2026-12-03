@@ -9,6 +9,7 @@ import {
 	CHAT_AND_CLI_OPERATIONS,
 	cliRowId,
 	mergeRegistry,
+	normalizeGeneration,
 	RETIRED_SEED_IDS,
 	sanitizeRowId,
 	takenRowIds,
@@ -177,6 +178,7 @@ export function saveRegistryRows(rows: ModelRow[], catalogs?: ModelCatalogCache[
 			http: row.http,
 			managedLaunch: row.managedLaunch ? toHomeLaunch(row.managedLaunch) : row.managedLaunch,
 			requestPreset: row.requestPreset,
+			generation: row.generation,
 			suggestions: row.suggestions,
 			seeded: row.seeded,
 			operationsLocked: row.operationsLocked,
@@ -354,6 +356,11 @@ export function updateRegistryRow(id: string, patch: Partial<ModelRow>): ModelRo
 	if (typeof patch.slug === 'string' && patch.slug.trim()) next.slug = patch.slug.trim();
 	if (typeof patch.disabled === 'boolean') next.disabled = patch.disabled;
 	if (typeof patch.autoRun === 'boolean') next.autoRun = patch.autoRun;
+	if (Object.hasOwn(patch, 'generation')) {
+		if (current.access !== 'remote_http' && current.access !== 'local_http')
+			throw Object.assign(new Error('Reasoning and output budget apply to HTTP models only'), { status: 400 });
+		next.generation = normalizeGeneration(patch.generation, true);
+	}
 
 	if (Array.isArray(patch.roles)) next.roles = patch.roles;
 	if ((current.access === 'remote_http' || current.runtime === 'openai' || current.runtime === 'llamacpp' || current.runtime === 'qwen3vl') && patch.http) {

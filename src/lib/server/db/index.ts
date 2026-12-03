@@ -191,6 +191,8 @@ client.exec(`CREATE TABLE IF NOT EXISTS detection_runs (
   prior_lines TEXT NOT NULL DEFAULT '[]',
   created_at INTEGER NOT NULL
 )`);
+if (!(client.pragma('table_info(detection_runs)') as { name: string }[]).some((c) => c.name === 'fusion'))
+	client.exec("ALTER TABLE detection_runs ADD COLUMN fusion TEXT NOT NULL DEFAULT '{}'");
 client.exec('CREATE INDEX IF NOT EXISTS idx_detection_runs_series ON detection_runs(series_id, created_at)');
 client.exec('CREATE INDEX IF NOT EXISTS idx_detection_runs_image ON detection_runs(image_id, created_at)');
 client.exec(`CREATE TABLE IF NOT EXISTS detection_regions (

@@ -8,6 +8,7 @@
     | "reorder"
     | "style-brush"
     | "assign-character"
+    | "delete-region"
     | "brush"
     | "erase"
     | "bubble-fill"
@@ -40,6 +41,7 @@
 
   const ALL: Record<PaletteId, ToolDef> = {
     'assign-character': { id: 'assign-character', icon: 'bi-person-badge', title: 'Assign character' },
+    'delete-region': { id: 'delete-region', icon: 'bi-x-square', title: 'Delete regions by clicking them' },
     select: { id: "select", icon: "bi-cursor", title: "Select (V)", key: "V" },
     region: {
       id: "region",
@@ -174,7 +176,7 @@
       ];
     if (step === "Translate" || step === "Review")
       return canEdit
-        ? [ALL.select, ALL.region, ALL.reorder, ...(step === 'Review' ? [ALL['assign-character']] : []), ALL["read-area"], ALL.censor, zoom]
+        ? [ALL.select, ALL.region, ALL.reorder, ...(step === 'Review' ? [ALL['assign-character'], ALL['delete-region']] : []), ALL["read-area"], ALL.censor, zoom]
         : [ALL.select, zoom];
     if (step === "Clean")
       return canClean

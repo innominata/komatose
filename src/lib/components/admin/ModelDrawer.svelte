@@ -18,7 +18,7 @@
 	import { deviceOptions, formatMiB, type DeviceRuntime } from '$lib/computeDevices';
 	import { IMAGE_EDIT_MODELS, imageEditWeightHost } from '$lib/imageEdit';
 	import { INSTALL_TARGETS, formatDisk, formatMemory } from '$lib/installCatalog';
-	import { CHAT_AND_CLI_OPERATIONS } from '$lib/modelRegistry';
+	import { CHAT_AND_CLI_OPERATIONS, MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS, REASONING_LEVELS, type ModelGeneration } from '$lib/modelRegistry';
 	import type { ProviderOperation } from '$lib/providerCatalog';
 	import { ROLES, type Role } from '$lib/roles';
 	import LocalModelEditor from '$lib/components/LocalModelEditor.svelte';
@@ -169,6 +169,16 @@
 		if (!row) return;
 		await run(async () => {
 			await apiPost('/api/admin/models', { action: 'update', id: row!.id, autoRun });
+			await refreshHub();
+		});
+	}
+	const REASONING_LABELS: Record<string, string> = { none: 'Off', low: 'Low', medium: 'Medium', high: 'High', max: 'Max' };
+	async function setGeneration(change: ModelGeneration) {
+		if (!row) return;
+		const generation = { ...row.generation, ...change };
+		await run(async () => {
+			await apiPost('/api/admin/models', { action: 'update', id: row!.id, generation });
+			toast('Request settings saved');
 			await refreshHub();
 		});
 	}
@@ -385,6 +395,34 @@
           <h4>Review automation</h4>
           <label class="switch"><input type="checkbox" aria-label="Autorun reviews" checked={row.autoRun === true} disabled={!!busy} onchange={(e) => void setAutoRun(e.currentTarget.checked)} /><span class="track"></span>Autorun</label>
           <p class="muted small">Run automatically when this model is in the council for Review Transcription or Review Translation. The setting applies to all users.</p>
+        </div>
+      {/if}
+
+      {#if row && (row.access === 'remote_http' || row.access === 'local_http')}
+        <div class="d-sec">
+          <h4>Reasoning &amp; budget</h4>
+          <div class="row" style="gap:1rem;flex-wrap:wrap">
+            <label>Reasoning <select
+              aria-label="Reasoning level"
+              value={row.generation?.reasoning ?? ''}
+              disabled={!!busy}
+              onchange={(e) => void setGeneration({ reasoning: (e.currentTarget.value || undefined) as ModelGeneration['reasoning'] })}
+            ><option value="">Default (app decides)</option>
+              {#each REASONING_LEVELS as level (level)}<option value={level}>{REASONING_LABELS[level]}</option>{/each}
+            </select></label>
+            <label>Minimum output tokens <input
+              type="number"
+              aria-label="Minimum output tokens"
+              min={MIN_OUTPUT_TOKENS}
+              max={MAX_OUTPUT_TOKENS}
+              step="256"
+              placeholder="Task default"
+              value={row.generation?.minOutputTokens ?? ''}
+              disabled={!!busy}
+              onchange={(e) => void setGeneration({ minOutputTokens: e.currentTarget.value === '' ? undefined : Number(e.currentTarget.value) })}
+            /></label>
+          </div>
+          <p class="muted small">Default turns thinking off for image and JSON requests on DeepSeek, Fireworks DeepSeek and Tencent hosts, so hidden reasoning cannot use up the answer's room. A level here is sent on every request: <code>thinking</code> on DeepSeek and Tencent, <code>chat_template_kwargs</code> on local llama.cpp, <code>reasoning_effort</code> elsewhere (Fireworks, OpenAI-compatible). Thinking counts toward output tokens; each request asks for at least the minimum, or more if the task needs it. api.deepseek.com is still capped at 4096.</p>
         </div>
       {/if}
 

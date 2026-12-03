@@ -67,6 +67,7 @@
       The text fills line 1, then line 2 and so on, at one size; a new paragraph starts a new line and an empty one skips a line.
       Drag the orange handles to shape a line, double-click a line to add a point, Shift-click a handle to remove it.
       Each line exports to Photoshop as its own type-on-a-path layer.
+      Style › Skew H slants the letters against their line, for lettering on a page seen in perspective; rotation and Skew V don't apply on a path.
     </p>
     {#if layout?.onPath && layout.overflow}
       <p class="tp-overflow" role="alert">

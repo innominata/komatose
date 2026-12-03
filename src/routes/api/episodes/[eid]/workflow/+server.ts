@@ -62,6 +62,7 @@ import {
   approveAllTranslations,
   approveEverything,
   saveSeriesReadingPreferences,
+  saveSeriesDetectionPreferences,
   keepCurrentLayouts,
   typesetRegions,
   acceptedRegionKind,
@@ -119,17 +120,16 @@ import {
   cancelGlossaryMine,
   decideGlossaryMineTerms,
 } from "$lib/server/glossaryMine";
-import { cancelDescribePages, startDescribePages } from "$lib/server/pageEdit";
+import { cancelDescribePages, cancelUpscalePages, startDescribePages } from "$lib/server/pageEdit";
 import { cancelReslice, startReslice } from "$lib/server/reslice";
 import { cancelPageProofread, cancelChapterRawProofread, startPageProofread, startPageProofreadFollowUp, startChapterRawProofread } from '$lib/server/pageProofread';
 import { assertProofreaderGrant, isKnownProofreaderEngine } from '$lib/server/proofreadService';
-import { SAM_TS_L_MODEL, maskModelName, parseDetectConf } from "$lib/server/detect";
-import { detectorSetupId, parseDetectorSetup } from "$lib/detectorSetup";
+import { SAM_TS_L_MODEL, maskModelName } from "$lib/server/detect";
 import { komatoseGpuEnabled } from "$lib/server/gpuMode";
 import { CLEAN_INPAINT_MODELS } from "$lib/cleanMethods";
 import { isAdmin } from "$lib/server/access";
 import { normalizeRegionKinds } from "$lib/regionCatalog";
-import { DETECTORS, type Episode, type PublicUser, type Series } from "$lib/types";
+import { type Episode, type PublicUser, type Series } from "$lib/types";
 import { pickStyle, pageArtwork, pageRawArtwork, MASK_GROW_MAX, MASK_GROW_MIN, type PageData, type RegionData, type Point, type Preferences, type WorkflowDoc } from "$lib/workflow";
 import { saveRegionTextMask, saveRegionTextMaskWand } from "$lib/server/textMask";
 import { readWorkingOrOrig } from "$lib/server/storage";
@@ -498,6 +498,7 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
         if (job.kind === "describe") cancelDescribePages(episode.id);
         if (job.kind === "mask-chapter") cancelChapterMask(job.id);
         if (job.kind === "reslice") cancelReslice(episode.id);
+        if (job.kind === "upscale") cancelUpscalePages(episode.id);
         aborts.get(job.id)?.abort();
         updateJob(job.id, "cancelled", {
           ...(job.progress || {}),
@@ -933,6 +934,10 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
           requireEdit(user);
           return json({ doc: saveSeriesReadingPreferences(series.id, b.expectedRevision, b.data) });
         }
+        if (b.data && ("rtdetrNeedsSecondOpinion" in b.data || "detectorSetup" in b.data || "detectConf" in b.data)) {
+          requireEdit(user);
+          return json({ doc: saveSeriesDetectionPreferences(series.id, b.expectedRevision, b.data) });
+        }
         if (b.data?.regionAi) {
           requireEdit(user);
           return json({
@@ -959,28 +964,10 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
       delete data.lang;
       delete data.direction;
       delete data.pageMode;
-      if (b.data && "detector" in b.data) {
-        if (!(DETECTORS as string[]).includes(String(b.data.detector)))
-          throw new WorkflowError("Invalid detector");
-      }
-      if (b.data && "detectorSetup" in b.data) {
-        // Any setup choice replaces a pre-setup detector, including "use the default".
-        delete data.detector;
-        if (b.data.detectorSetup == null || b.data.detectorSetup === "") delete data.detectorSetup;
-        else {
-          const setup = parseDetectorSetup(b.data.detectorSetup);
-          if (!setup) throw new WorkflowError("Invalid detector setup");
-          data.detectorSetup = detectorSetupId(setup);
-        }
-      }
-      if (b.data && "detectConf" in b.data) {
-        if (b.data.detectConf == null || b.data.detectConf === "") delete data.detectConf;
-        else {
-          const conf = parseDetectConf(b.data.detectConf);
-          if (conf == null) throw new WorkflowError("Invalid detection confidence");
-          data.detectConf = conf;
-        }
-      }
+      // A series setting; a chapter copy would be ignored.
+      delete data.rtdetrNeedsSecondOpinion;
+      if (b.data && ("detector" in b.data || "detectorSetup" in b.data || "detectConf" in b.data))
+        throw new WorkflowError("The text detector and detection confidence belong to the series. Save them with scope \"series\".");
       if (b.data && "transcribeEnglish" in b.data)
         data.transcribeEnglish = b.data.transcribeEnglish === true;
       if (b.data && "punctuationOnly" in b.data)

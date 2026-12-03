@@ -210,6 +210,11 @@ export type Preferences = {
   detectorSetup?: string;
   /** RT-DETR/CTD/Paddle score cutoff. Higher = fewer false boxes (flames, empty art). Unset follows the admin default. */
   detectConf?: number;
+  /**
+   * Series setting: RT-DETR boxes are kept only when another detector agrees, whatever their
+   * score. For art RT-DETR mistakes for speech bubbles (round white faces and eyes).
+   */
+  rtdetrNeedsSecondOpinion?: boolean;
   /** Create regions for lettering that is already English. Off unless the chapter turns it on. */
   transcribeEnglish?: boolean;
   /**
@@ -398,6 +403,12 @@ export type RegionData = {
   /** Retain the region and its text while suppressing its English lettering. */
   renderEnabled?: boolean;
   directorRenderingReview?: {runId:string;duplicateOf:string;evidence:string;reviewed?:boolean};
+  /**
+   * Director stopped on this region: the saved proofread did not resolve it and no
+   * follow-up was asked. Kept with the text it saw, so it reads as current only until
+   * someone changes the source or English or approves the region (see directorNotes).
+   */
+  directorUnresolved?: { runId: string; at: number; source: string; body: string; message: string };
   /** Machine exclusions stay distinguishable from a later human ignore/edit. */
   directorDetectionReview?: {
     runId: string;

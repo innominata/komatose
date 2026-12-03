@@ -48,7 +48,7 @@ test('confidence is clamped and blank means "use the default"', () => {
 	assert.equal(clampDetectConf('0.35'), 0.35);
 });
 
-test('admin default is saved and chapters follow it unless they pick their own', () => {
+test('admin default is saved and chapters follow it unless a choice was saved', () => {
 	assert.equal(detectorDefaults().saved, false);
 	assert.throws(() => saveDetectorDefaults({ setup: 'heuristic+sam-ts-l' }), /Unknown detector setup/);
 	const saved = saveDetectorDefaults({ setup: 'heuristic', conf: 0.4 });
@@ -79,4 +79,32 @@ test('add-ons that are not installed are dropped and reported', () => {
 	assert.equal(resolved.conf, 0.4, 'saving a setup keeps the saved confidence');
 	assert.deepEqual(resolved.setup, { base: 'ctd', coo: false, samTsL: false });
 	assert.equal(resolved.skipped.length, 2);
+});
+
+test('the series detector and confidence apply to every chapter and replace old chapter choices', async () => {
+	const { sqlite } = await import('../src/lib/server/db');
+	const { getDoc } = await import('../src/lib/server/workflowStore');
+	const { preferences, saveSeriesDetectionPreferences } = await import('../src/lib/server/workflowService');
+	sqlite.prepare("INSERT INTO series(id,slug,title,created_at,updated_at) VALUES('s-det','s-det','Series',1,1)").run();
+	sqlite.prepare("INSERT INTO episodes(id,series_id,slug,title,status,created_at,updated_at) VALUES('ep-a','s-det','a','A','raws',1,1),('ep-b','s-det','b','B','raws',1,1)").run();
+	putDoc('ep-a', 'chapter:ep-a', { detectConf: 0.3, transcribeEnglish: true }, 0);
+
+	assert.equal(resolveDetector('ep-a').conf, 0.3, 'an old chapter choice still runs until the series has one');
+	assert.throws(() => saveSeriesDetectionPreferences('s-det', 0, { detectConf: 'abc' }), /Invalid detection confidence/);
+	assert.throws(() => saveSeriesDetectionPreferences('s-det', 0, { detectorSetup: 'ctd+nope' }), /Invalid detector setup/);
+
+	saveSeriesDetectionPreferences('s-det', 0, { detectConf: 0.8, detectorSetup: 'ctd' });
+	for (const id of ['ep-a', 'ep-b']) {
+		const resolved = resolveDetector(id);
+		assert.equal(resolved.source, 'series');
+		assert.equal(resolved.conf, 0.8);
+		assert.equal(detectorSetupId(resolved.setup), 'ctd');
+		assert.equal(preferences(id, 's-det').detectConf, 0.8);
+	}
+	assert.deepEqual(getDoc('chapter:ep-a', {}).data, { transcribeEnglish: true }, 'the old chapter copy is dropped, other chapter settings kept');
+
+	const series = getDoc('series:s-det', {});
+	saveSeriesDetectionPreferences('s-det', series.revision, { detectConf: null });
+	assert.equal(resolveDetector('ep-b').conf, 0.4, 'clearing the series confidence falls back to the admin default');
+	assert.equal(detectorSetupId(resolveDetector('ep-b').setup), 'ctd', 'and leaves the series detector alone');
 });

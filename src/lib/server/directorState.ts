@@ -60,7 +60,7 @@ export function pageFingerprint(episodeId: string, imageId: string): string {
   const content = { image: { filename:snap.image.filename, updatedAt:snap.image.updated_at, caption:snap.image.caption, pageNumber:snap.image.page_number },
     lines:snap.lines.map(line => { const {status:_status,...data}=lineValues(line); return {id:line.id,...data}; }),
     docs:snap.docs.map(doc => {
-      const {completed:_done,cleanApproved:_clean,maskApproved:_mask,geometryApproved:_geometry,thumbnail:_thumb,thumbnailAt:_thumbAt,...data}=JSON.parse(doc.data);
+      const {completed:_done,cleanApproved:_clean,maskApproved:_mask,geometryApproved:_geometry,thumbnail:_thumb,thumbnailAt:_thumbAt,directorUnresolved:_unresolved,...data}=JSON.parse(doc.data);
       return {id:doc.id,data};
     }) };
   // Machine evidence is independent of human approval and completion.

@@ -8,6 +8,7 @@
     oncharacter,
     onmanagecharacters,
     onstopcharacter,
+    onstopdelete,
     radius = $bindable(24),
     feather = $bindable(100),
     growAmount = $bindable(10),
@@ -32,6 +33,7 @@
     oncharacter?: (id: string) => void;
     onmanagecharacters?: () => void;
     onstopcharacter?: () => void;
+    onstopdelete?: () => void;
     radius?: number;
     feather?: number;
     growAmount?: number;
@@ -53,6 +55,7 @@
 
   const TOOL_INFO: Record<string, { icon: string; label: string; hint: string }> = {
     'assign-character': { icon: 'bi-person-badge', label: 'Assign character', hint: 'Choose a character, then click dialogue or thought regions. Esc stops.' },
+    'delete-region': { icon: 'bi-x-square', label: 'Delete region', hint: 'Click a region to delete it. Ctrl+Z or Undo brings it back. Esc stops.' },
     crop: { icon: "bi-crop", label: "Crop", hint: "Drag the crop box, then Apply." },
     split: { icon: "bi-vr", label: "Split page", hint: "Drag the line to where the page should split, then Apply." },
     "add-break": { icon: "bi-plus-lg", label: "Add page break", hint: "Click the strip to add a break. It snaps to solid-colour gaps; hold Alt to place it freely." },
@@ -91,6 +94,7 @@
       tool === "reorder" ||
       tool === "style-brush" ||
       tool === 'assign-character' ||
+      tool === 'delete-region' ||
       showNudge,
   );
 </script>
@@ -108,6 +112,9 @@
       </select></label>
       <button type="button" onclick={onmanagecharacters}>Manage characters</button>
       <button type="button" onclick={onstopcharacter}>Done assigning</button>
+    {/if}
+    {#if tool === 'delete-region'}
+      <button type="button" onclick={onstopdelete}>Done deleting</button>
     {/if}
     {#if showWand && (tool === "brush" || tool === "erase")}
       <div class="mode" role="group" aria-label="Text mask mode">

@@ -18,6 +18,7 @@ import { modelDefaultFor } from './modelDefaultStore';
 import { writeAtomicJson } from './modelPackJournal';
 import { DATA_DIR } from './paths';
 import { getDoc } from './workflowStore';
+import { sqlite } from './db';
 
 type StoredDetector = { version: 1; setup: string; conf: number };
 
@@ -81,26 +82,30 @@ export type ResolvedDetector = {
 	setup: DetectorSetupConfig;
 	conf: number;
 	/** Where the choice came from, so job logs can say why a setup ran. */
-	source: 'request' | 'chapter' | 'default';
+	source: 'request' | 'series' | 'chapter' | 'default';
 	/** Add-ons the choice asked for that this machine cannot run. */
 	skipped: string[];
 };
 
 /**
  * The detector a chapter transcription runs: an explicit request, then the
- * chapter's own choice, then the admin default. A chapter saved before setups
- * existed keeps its old detector with the add-ons it used to get.
+ * series choice, then a choice the chapter saved before detection was a series
+ * setting, then the admin default. A chapter saved before setups existed keeps
+ * its old detector with the add-ons it used to get.
  */
 export function resolveDetector(
 	episodeId: string,
 	override: { setup?: DetectorSetupConfig; conf?: number } = {},
 ): ResolvedDetector {
 	const chapter = getDoc<Partial<Preferences>>(`chapter:${episodeId}`, {}).data;
+	const seriesId = (sqlite.prepare('SELECT series_id FROM episodes WHERE id=?').get(episodeId) as { series_id?: string } | undefined)?.series_id;
+	const series = seriesId ? getDoc<Partial<Preferences>>(`series:${seriesId}`, {}).data : {};
 	const defaults = detectorDefaults();
+	const seriesSetup = parseDetectorSetup(series.detectorSetup);
 	const chapterSetup = parseDetectorSetup(chapter.detectorSetup) ??
 		(chapter.detector ? legacySetup(chapter.detector) : undefined);
-	const setup = override.setup ?? chapterSetup ?? parseDetectorSetup(defaults.setup)!;
-	const conf = override.conf ?? clampDetectConf(chapter.detectConf) ?? defaults.conf;
+	const setup = override.setup ?? seriesSetup ?? chapterSetup ?? parseDetectorSetup(defaults.setup)!;
+	const conf = override.conf ?? clampDetectConf(series.detectConf) ?? clampDetectConf(chapter.detectConf) ?? defaults.conf;
 	const skipped: string[] = [];
 	const effective = { ...setup };
 	if (effective.coo && !defaults.available.coo?.installed) {
@@ -114,7 +119,7 @@ export function resolveDetector(
 	return {
 		setup: effective,
 		conf,
-		source: override.setup ? 'request' : chapterSetup ? 'chapter' : 'default',
+		source: override.setup ? 'request' : seriesSetup ? 'series' : chapterSetup ? 'chapter' : 'default',
 		skipped,
 	};
 }

@@ -1,6 +1,7 @@
 import { forgetDirectorModelState } from './directorModel';
 import { DIRECTOR_VERSION, directorFindingKey, directorPageOutcome, directorPolicy, fullDirectorTasks, type DirectorFinding, type DirectorPolicy, type DirectorTask } from '../director';
-import { runAutomationPage, stageFingerprint, type AutomationContext } from './directorAutomation';
+import { runAutomationPage, stageFingerprint, UnresolvedRegionError, type AutomationContext } from './directorAutomation';
+import { broadcast } from './realtime';
 import { memorySettings, memoryOverview, memoryFingerprint, proofreaderRegionCrop } from './directorMemory';
 import { recoverDirectorOperations, auditedDirectorOperation } from './directorState';
 import { getEpisode, getSeries } from './queries';
@@ -467,7 +468,16 @@ function automationContext(run:Run,series:Series,episode:Episode,user:PublicUser
         directorEvent(run.id,episode.id,imageId,'critique:reused',{mode:'raw-follow-up',parentJobId:saved.id,jobId:cached.id,lineId:line.id,critique:cached.progress.critique});
         return String(cached.progress.critique);
       }
-      if(savedOnly || !policy.tasks.includes('proofread-followups')) throw new WorkflowError(`Region ${line.id}: the saved proofread could not resolve this region. Left for manual review; no proofreader follow-up was requested.`);
+      if(savedOnly || !policy.tasks.includes('proofread-followups')) {
+        // Mark the region so the studio can badge it for manual review.
+        const message=savedOnly
+          ? 'Director could not apply the saved proofread to this region, and was set to use saved proofreads only.'
+          : 'Director could not apply the saved proofread to this region, and proofreader follow-up questions are turned off.';
+        const doc=getDoc<RegionData>(`region:${line.id}`,{});
+        const saved=putDoc(episode.id,doc.id,{...doc.data,directorUnresolved:{runId:run.id,at:Date.now(),source:line.source??'',body:line.body??'',message}},doc.revision);
+        broadcast(episode.id,{type:'workflow:changed',id:doc.id,revision:saved.revision});
+        throw new UnresolvedRegionError(`Region ${line.id}: the saved proofread could not resolve this region. Left for manual review; no proofreader follow-up was requested.`);
+      }
       const engine=String(saved.payload.engine||'');
       if(isKnownProofreaderEngine(engine)) assertProofreaderGrant(user,engine);
       const cropHash=await storeAsset(crop);directorAsset(run.id,cropHash);

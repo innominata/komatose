@@ -792,6 +792,7 @@ export async function fitText(
   const warp = box ? textWarpMap(box, style) : undefined;
   type Glyph = { d?: string; transform?: string; style: number; unit: number; row: number };
   const glyphs: Glyph[] = [];
+  const pathSkew = onPath ? Math.round((style.skewX ?? 0) * 100) / 100 : 0;
   for (const [rowIndex, row] of rows.entries()) {
     const frame = row.path !== undefined ? frames[row.path] : undefined;
     let x = row.x;
@@ -814,7 +815,10 @@ export async function fitText(
             const ox = -(p.xAdvance * scale * st.hs) / 2 + p.xOffset * scale * st.hs;
             const oy = -p.yOffset * scale * st.vs - shift;
             glyphs.push({
-              transform: `matrix(${placed.join(" ")}) translate(${ox} ${oy}) scale(${scale * st.hs} ${-scale * st.vs})${italic ? " skewX(12)" : ""}`,
+              // Skew H slants each letter against its own stretch of path (a path follows the
+              // baseline, so a whole-layer skew would bend the path too): lettering on a page
+              // seen in perspective leans with the page's verticals.
+              transform: `matrix(${placed.join(" ")})${pathSkew ? ` skewX(${pathSkew})` : ""} translate(${ox} ${oy}) scale(${scale * st.hs} ${-scale * st.vs})${italic ? " skewX(12)" : ""}`,
               d: run.glyphs[i].path.toSVG(),
               style: part.style,
               unit: scale * Math.sqrt(st.hs * st.vs),

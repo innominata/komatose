@@ -17,6 +17,7 @@
     type LineRow,
   } from "$lib/types";
   import { builtinRegionKinds, regionKindOptions, type RegionKind } from "$lib/regionCatalog";
+  import { DIRECTOR_UNRESOLVED_HINT } from "$lib/directorNotes";
 
   export type RegionSuggestion = {
     id: string;
@@ -44,6 +45,7 @@
     overflow = false,
     decision,
     decisionStale = false,
+    directorNote,
     glossary = [],
     speaker,
     onassigncharacter,
@@ -78,6 +80,8 @@
     overflow?: boolean;
     decision?: TranscriptionDecision;
     decisionStale?: boolean;
+    /** Director could not apply the saved proofread to this region; why, while current. */
+    directorNote?: string;
     glossary?: GlossaryTerm[];
     speaker?: CharacterAssignment;
     onassigncharacter?: (line: LineRow, characterId: string | null) => void;
@@ -231,6 +235,9 @@
       {/if}
       {#each glossaryCharacters(glossary) as character (character.id)}<option value={character.id}>{characterLabel(character)}</option>{/each}
     </select></label>
+  {/if}
+  {#if directorNote}
+    <div class="alert attn" data-find="director-unresolved" title={directorNote}><i class="bi bi-robot" aria-hidden="true"></i> {DIRECTOR_UNRESOLVED_HINT}</div>
   {/if}
   {#if line.sourceState === "ignored"}
     <div class="alert muted"><i class="bi bi-slash-circle" aria-hidden="true"></i> Ignored{line.ignoreReason ? `: ${line.ignoreReason}` : ""}</div>

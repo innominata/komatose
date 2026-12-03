@@ -117,6 +117,7 @@
         "region-ocr": "Region OCR",
         describe: "Scene description",
         reslice: "Reslice strips",
+        upscale: "Upscale pages",
         "typeset-all": "Auto-fit text",
         export: "Export",
         selection: "Selection translate",

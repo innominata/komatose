@@ -25,6 +25,8 @@ export function recordDetectionRun(opts: {
   width: number;
   height: number;
   outputs: Record<string, WorkerRegion[]>;
+  /** Series fusion choices in effect, so a replay starts from what really ran. */
+  fusion?: Record<string, unknown>;
 }): string {
   const id = nid();
   // Contours are geometry, not evidence: replaying fusion needs boxes, scores and classes.
@@ -34,9 +36,9 @@ export function recordDetectionRun(opts: {
   const prior = (sqlite.prepare("SELECT id FROM lines WHERE episode_id=? AND image_id=?").all(opts.episodeId, opts.imageId) as { id: string }[])
     .map((r) => r.id);
   sqlite.prepare(
-    "INSERT INTO detection_runs(id,series_id,episode_id,image_id,setup,conf,width,height,outputs,prior_lines,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    "INSERT INTO detection_runs(id,series_id,episode_id,image_id,setup,conf,width,height,outputs,prior_lines,fusion,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
   ).run(id, opts.seriesId, opts.episodeId, opts.imageId, opts.setup, opts.conf ?? null, opts.width, opts.height,
-    JSON.stringify(outputs), JSON.stringify(prior), Date.now());
+    JSON.stringify(outputs), JSON.stringify(prior), JSON.stringify(opts.fusion ?? {}), Date.now());
   return id;
 }
 

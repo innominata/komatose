@@ -177,6 +177,13 @@ export const REMOTE_PROVIDERS: RemoteProvider[] = [
 		notes: 'Novita publishes /v3/openai as its base; leave the path as published instead of appending /v1.',
 	},
 	{
+		id: 'subquadratic',
+		name: 'Subquadratic',
+		group: 'global',
+		baseUrl: 'https://api.subq.ai/v1',
+		apiKeyEnv: 'SUBQ_API_KEY',
+	},
+	{
 		id: 'azure-openai',
 		name: 'Azure OpenAI',
 		group: 'global',

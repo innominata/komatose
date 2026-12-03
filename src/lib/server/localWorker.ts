@@ -360,6 +360,7 @@ export async function rawLocalOperation(
   const requestedDevice = typeof payload.device === 'string' && payload.device !== 'auto'
     ? payload.device : detectorChoice && detectorChoice !== 'auto' ? detectorChoice : undefined;
   const cleanGpu =
+    payload.cmd === "upscale" ||
     payload.method === "lama" ||
     payload.method === "sam" ||
     payload.method === "aot" ||

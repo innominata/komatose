@@ -108,6 +108,7 @@ export const STUDIO_ACTIONS: StudioAction[] = [
   A("Read area with image model", "Translate/Review › Tool rail", "Palette", { stage: "translate", tool: "read-area" }, "tool-read-area", "vision"),
   A("Reorder reading flow", "Translate/Review › Tool rail (O)", "Palette", tr({ tool: "reorder" }), "tool-reorder"),
   A('Assign character to dialogue', 'Review › Tool rail › Assign character', 'Choose a glossary character, then click regions', { stage: 'review', tool: 'assign-character' }, 'tool-assign-character', 'speaker thought character voice'),
+  A('Delete regions by clicking', 'Review › Tool rail › Delete region', 'Click regions to delete them; Undo restores them', { stage: 'review', tool: 'delete-region' }, 'tool-delete-region', 'remove erase region box'),
   A("Search source & English across the chapter", "Translate › Regions tab › Search", "Translate inspector", tr(), "search"),
   A("Show unresolved regions only", "Translate › Regions tab", "Translate inspector", tr(), "unresolved"),
   A("Import a script / place unplaced lines", "Inspector › Page & script", "Translate inspector expander", tr({ tab: "page" }), "import-script"),

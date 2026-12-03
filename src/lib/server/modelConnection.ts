@@ -53,6 +53,7 @@ export function modelHttpConfig(
         ? "openai"
         : "llamacpp",
     requestPreset: row.requestPreset || "generic",
+    generation: row.generation,
     requireApiKey: row.access === "remote_http",
     managed: Boolean(managed),
   };

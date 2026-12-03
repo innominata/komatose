@@ -76,6 +76,7 @@
 		"test:series-backups": "node --import tsx tests/series-backups.test.ts",
 		"test:browser-series-backups": "node scripts/test-browser.mjs scripts/check-browser-series-backups.mjs",
 		"test:production-reslice": "node scripts/check-production-reslice.mjs",
+		"test:browser-normalize-widths": "node scripts/test-browser.mjs scripts/check-browser-normalize-widths.mjs",
 		"test:browser-strip-breaks": "node scripts/test-browser.mjs scripts/check-browser-strip-breaks.mjs",
 		"test:browser-region-text-drop": "node scripts/test-browser.mjs scripts/check-browser-region-text-drop.mjs",
 		"test:browser-text-undo": "node scripts/test-browser.mjs scripts/check-browser-text-undo.mjs",

@@ -158,7 +158,16 @@ function secondOpinion(a: Candidate, b: Candidate) {
   );
 }
 
-function standsAlone(c: Candidate) {
+/** Per-series fusion choices, as opposed to the tuned thresholds in FUSION. */
+export type FusionOptions = {
+  /**
+   * False when RT-DETR boxes need another detector to agree, whatever their score: on some
+   * art styles (round white faces and eyes) it finds "bubbles" with high confidence.
+   */
+  rtdetrAlone?: boolean;
+};
+
+function standsAlone(c: Candidate, options: FusionOptions = {}) {
   switch (c.source) {
     case "coo":
       return true;
@@ -166,6 +175,7 @@ function standsAlone(c: Candidate) {
       // Reported only for lines the recogniser could read.
       return true;
     case "rtdetr":
+      if (options.rtdetrAlone === false) return false;
       return c.score >= (c.cls === "text_free" ? FUSION.alone.rtdetrFree : FUSION.alone.rtdetrBubble);
     case "ctd":
       return c.score >= FUSION.alone.ctd;
@@ -195,7 +205,7 @@ export function fuseDetections(
     ran?: DetectorSource[];
     /** Smallest side, in page pixels, of a region only the lettering mask found. */
     minAdoptPx?: number;
-  } = {},
+  } & FusionOptions = {},
 ): FusedRegion[] {
   const passthrough: FusedRegion[] = [];
   const text: Candidate[] = [];
@@ -219,7 +229,9 @@ export function fuseDetections(
   const backed = text
     .filter((c) => {
       if (c.source === "sam-ts-l") return samTsLOnly || text.some((d) => secondOpinion(c, d));
-      return !crossChecked || standsAlone(c) || text.some((d) => secondOpinion(c, d));
+      // A lone box detector has nobody to check it, except RT-DETR when told to wait for a second opinion.
+      const unchecked = !crossChecked && !(c.source === "rtdetr" && opts.rtdetrAlone === false);
+      return unchecked || standsAlone(c, opts) || text.some((d) => secondOpinion(c, d));
     })
     .sort((a, b) => rank(a.source) - rank(b.source) || b.score - a.score);
 

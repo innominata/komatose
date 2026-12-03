@@ -74,6 +74,7 @@
     colorFor = (id) => regionColor(id, builtinRegionKinds()),
     labelFor = (id) => regionKindLabel(id, builtinRegionKinds()),
     speakerLabelFor = () => '',
+    regionDirectorNote = () => undefined,
     pageImage,
     cloneSource = null,
     cloneOffset = null,
@@ -130,6 +131,7 @@
     onreorderclick,
     onstylebrush,
     onassigncharacter,
+    ondeleteregion,
     startPolygonDrag,
     startRotation,
     rotationKey,
@@ -148,7 +150,11 @@
     pageTool: string;
     tool: string;
     speakerLabelFor?: (id: string) => string;
+    /** Director's note that it could not apply the saved proofread to a region, while current. */
+    regionDirectorNote?: (line: LineRow) => string | undefined;
     onassigncharacter?: (id: string) => void;
+    /** The Review step's Delete region tool: a click deletes the region. */
+    ondeleteregion?: (id: string) => void;
     zoom: number;
     zooming: boolean;
     compare: boolean;
@@ -1026,7 +1032,7 @@
                 height={(l.h ?? 0.1) * sp.page.height}
                 fill="transparent"
                 stroke={colorFor(l.lineType)}
-                stroke-opacity="0.8"
+                stroke-opacity="1"
                 stroke-width="1.5"
                 vector-effect="non-scaling-stroke"
               />
@@ -1324,6 +1330,7 @@
           {@const missing = step === "Review" ? missingRegionCopy(l) : null}
           {@const missingSource = missing === "source" || missing === "both"}
           {@const missingEnglish = missing === "english" || missing === "both"}
+          {@const directorNote = ["Translate", "Review"].includes(step) ? regionDirectorNote(l) : undefined}
           {@const selectedRegion = lineId === l.id}
           {@const speaker = speakerLabelFor(l.id)}
           {@const label = `${i + 1} · ${labelFor(l.lineType)}${speaker && ['Review', 'Translate'].includes(step) ? ` · ${speaker}` : ''}`}
@@ -1348,6 +1355,7 @@
             class:reorder-pick={reorderFromId === l.id}
             class:overflow
             class:missing-copy={!!missing}
+            class:delete-target={tool === 'delete-region'}
             ><rect
               x={(l.x ?? 0) * page.width}
               y={(l.y ?? 0) * page.height}
@@ -1355,14 +1363,14 @@
               height={(l.h ?? 0.1) * page.height}
               fill={lineId === l.id || reorderFromId === l.id ? `${color}18` : "transparent"}
               stroke={reorderFromId === l.id ? "#f0c14b" : overflow ? "#e24c4c" : missing ? "#f0c14b" : color}
-              stroke-opacity="0.8"
+              stroke-opacity="1"
               stroke-width={lineId === l.id || reorderFromId === l.id ? 3 : 1.5}
               stroke-dasharray={reorderFromId === l.id ? "6 4" : undefined}
               vector-effect="non-scaling-stroke"
-              pointer-events={["select", "reorder", "style-brush", 'assign-character'].includes(tool) ? "all" : "none"}
+              pointer-events={["select", "reorder", "style-brush", 'assign-character', 'delete-region'].includes(tool) ? "all" : "none"}
               role="button"
               tabindex="0"
-              aria-label={`Region ${i + 1}, ${labelFor(l.lineType)}${speaker ? `, speaker ${speaker}` : ''}${overflow ? ", text overflow" : ""}${missing ? `, ${missingRegionCopyLabel(missing)}` : ""}`}
+              aria-label={`Region ${i + 1}, ${labelFor(l.lineType)}${speaker ? `, speaker ${speaker}` : ''}${overflow ? ", text overflow" : ""}${missing ? `, ${missingRegionCopyLabel(missing)}` : ""}${directorNote ? ", Director could not apply the saved proofread" : ""}`}
               aria-invalid={overflow || undefined}
               aria-describedby={selectedRegion ? `region-label-${l.id}` : undefined}
               aria-pressed={lineId === l.id}
@@ -1371,7 +1379,7 @@
                 openActions(e, page.id, l.id);
               }}
               onpointerdown={(e) => {
-                if (tool === "reorder" || tool === "style-brush" || tool === 'assign-character') {
+                if (tool === "reorder" || tool === "style-brush" || tool === 'assign-character' || tool === 'delete-region') {
                   e.stopPropagation();
                   return;
                 }
@@ -1382,6 +1390,7 @@
                 if (tool === "reorder") onreorderclick?.(l.id);
                 else if (tool === "style-brush") onstylebrush(l.id);
                 else if (tool === 'assign-character') onassigncharacter?.(l.id);
+                else if (tool === 'delete-region') ondeleteregion?.(l.id);
                 else selectLine(l.id, "page");
               }}
               onkeydown={(e) => {
@@ -1389,6 +1398,7 @@
                 if (tool === "reorder") onreorderclick?.(l.id);
                 else if (tool === "style-brush") onstylebrush(l.id);
                 else if (tool === 'assign-character') onassigncharacter?.(l.id);
+                else if (tool === 'delete-region') ondeleteregion?.(l.id);
                 else selectLine(l.id, "page");
               }}
             />
@@ -1412,7 +1422,7 @@
                 <text id={`region-label-${l.id}`} x="4" y="11">{label}</text>
               </g>
             {/if}
-            {#if overflow || missingSource || missingEnglish}
+            {#if overflow || missingSource || missingEnglish || directorNote}
               <g
                 class="region-flags"
                 transform={`translate(${Math.min(page.width - 4 * regionLabelScale, ((l.x ?? 0) + (l.w ?? 0.2)) * page.width)} ${Math.max(0, (l.y ?? 0) * page.height)}) scale(${regionLabelScale})`}
@@ -1440,6 +1450,16 @@
                     <title>No English text</title>
                     <circle cx="-11" cy="11" r="9" fill="#ff9f43" stroke="#10161f" stroke-width="1.5" />
                     <text x="-11" y="15.5" text-anchor="middle">E</text>
+                  </g>
+                {/if}
+                {#if directorNote}
+                  <g
+                    class="region-missing region-director"
+                    transform={`translate(${-22 * [overflow, missingSource, missingEnglish].filter(Boolean).length} 0)`}
+                  >
+                    <title>Director couldn't apply the saved proofread here. {directorNote}</title>
+                    <circle cx="-11" cy="11" r="9" fill="#b48cff" stroke="#10161f" stroke-width="1.5" />
+                    <text x="-11" y="15.5" text-anchor="middle">D</text>
                   </g>
                 {/if}
               </g>
@@ -1884,6 +1904,13 @@
   }
   .reorder-pick {
     filter: drop-shadow(0 0 4px #f0c14b88);
+  }
+  .delete-target > rect {
+    cursor: pointer;
+  }
+  .delete-target > rect:hover {
+    stroke: #e24c4c;
+    fill: #e24c4c33;
   }
   .region-label text {
     fill: #000;

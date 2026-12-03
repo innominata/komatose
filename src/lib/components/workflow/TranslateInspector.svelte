@@ -28,6 +28,7 @@
     suggestions,
     regionOverflow,
     regionDecision = () => undefined,
+    regionDirectorNote = () => undefined,
     regionDecisionStale = () => false,
     glossary = [],
     speakerFor = () => undefined,
@@ -90,6 +91,8 @@
     suggestions: RegionSuggestion[];
     regionOverflow: (id: string) => boolean;
     regionDecision?: (line: LineRow) => TranscriptionDecision | undefined;
+    /** Director's note that it could not apply the saved proofread here, while current. */
+    regionDirectorNote?: (line: LineRow) => string | undefined;
     regionDecisionStale?: (line: LineRow) => boolean;
     glossary?: GlossaryTerm[];
     speakerFor?: (id: string) => import('$lib/characters').CharacterAssignment | undefined;
@@ -225,6 +228,7 @@
     suggestions={suggestions.filter((s) => s.line_id === l.id)}
     overflow={regionOverflow(l.id)}
     decision={regionDecision(l)}
+    directorNote={regionDirectorNote(l)}
     decisionStale={regionDecisionStale(l)}
     {glossary}
     speaker={speakerFor(l.id)}

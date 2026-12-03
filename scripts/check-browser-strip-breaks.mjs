@@ -43,7 +43,7 @@ try {
   // Flat colour is a solid band, so give every row a contrasting pixel, then paint three
   // white gutters centred on 1200, 2400 and 3600.
   const W = 800, H = 4800, raw = Buffer.alloc(W * H * 3, 40);
-  for (let y = 0; y < H; y++) raw[(y * W + 799) * 3] = 220;
+  for (let y = 0; y < H; y++) raw[(y * W + 400) * 3] = 220;
   for (const top of [1190, 2390, 3590]) raw.fill(255, top * W * 3, (top + 20) * W * 3);
   const upload = await context.request.post(`${api}/images`, { multipart: {
     files: { name: "long-strip.png", mimeType: "image/png",

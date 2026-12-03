@@ -80,11 +80,11 @@ try {
   await regionButton.click();
   await expect(label.locator("text")).toHaveText(/^1 · Dialogue$/);
 
-  // Region borders sit at 80% opacity.
+  // Region borders are fully opaque; ghost mode is for seeing through them.
   const strokeOpacity = await page
     .locator(`rect[aria-label^="Region 1,"]`)
     .getAttribute("stroke-opacity");
-  expect(strokeOpacity).toBe("0.8");
+  expect(strokeOpacity).toBe("1");
 
   // Reading-flow arrows are black at 25% opacity, and only in Review.
   await expect(page.locator("path.flow-arrow")).toHaveCount(0);
@@ -225,7 +225,7 @@ try {
 
   if (errors.length) throw new Error(errors.join("\n"));
   console.log(
-    "Browser acceptance passed: region labels outside the selection, 80% region borders, black 25% reading-flow arrows, per-user region colors saved from the View menu, dynamic series region types added, assigned, and removed without losing existing labels.",
+    "Browser acceptance passed: region labels outside the selection, opaque region borders, black 25% reading-flow arrows, per-user region colors saved from the View menu, dynamic series region types added, assigned, and removed without losing existing labels.",
   );
 } finally {
   await page

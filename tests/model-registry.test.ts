@@ -500,6 +500,7 @@ test('remote OpenAI profile sends json_object, not json_schema', async () => {
 		openaiChatCompletions,
 		openaiMaxTokens,
 		openaiThinking,
+		fireworksReasoningEffort,
 		responseFormatRejected,
 	} = await import('../src/lib/server/openaiHttp');
 	assert.equal(isDeepSeekHost('https://api.deepseek.com/v1'), true);
@@ -514,6 +515,14 @@ test('remote OpenAI profile sends json_object, not json_schema', async () => {
 	assert.deepEqual(openaiThinking('https://tokenhub.tencentmaas.com/v1', true, true), { type: 'disabled' });
 	assert.deepEqual(openaiThinking('https://tokenhub-intl.tencentcloudmaas.com/v1', false, true), { type: 'enabled' });
 	assert.equal(openaiThinking('https://api.hunyuan.cloud.tencent.com/v1', true, true), undefined);
+	const fw = 'https://api.fireworks.ai/inference/v1';
+	const v41 = 'accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast';
+	assert.equal(fireworksReasoningEffort(fw, v41, true, true), 'none');
+	assert.equal(fireworksReasoningEffort(fw, v41, false, true, true), 'none');
+	assert.equal(fireworksReasoningEffort(fw, v41, false, false), 'none');
+	assert.equal(fireworksReasoningEffort(fw, v41, false, true), undefined);
+	assert.equal(fireworksReasoningEffort(fw, 'accounts/fireworks/models/qwen3p8-235b', true, true), undefined);
+	assert.equal(fireworksReasoningEffort('https://api.deepseek.com/v1', 'deepseek-chat', true, true), undefined);
 	assert.equal(openaiMaxTokens('https://api.deepseek.com/v1', 8192), DEEPSEEK_MAX_OUTPUT_TOKENS);
 	assert.equal(openaiMaxTokens('https://api.openai.com/v1', 8192), 8192);
 	const schema = { type: 'json_schema', json_schema: { name: 'scan_translate', strict: true, schema: { type: 'object' } } };
@@ -629,6 +638,45 @@ test('remote OpenAI profile sends json_object, not json_schema', async () => {
 				}),
 			/4096-token output limit/,
 		);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+test('a host that fixes temperature gets a retry with its value, remembered for later calls', async () => {
+	const { openaiChatCompletions, temperatureRejected } = await import('../src/lib/server/openaiHttp');
+	const subq =
+		'{"error":{"message":"Unsupported value: \'temperature\' must be 1.","type":"invalid_request_error","code":"unsupported_value","param":"temperature"}}';
+	assert.deepEqual(temperatureRejected(400, subq), { value: 1 });
+	assert.deepEqual(
+		temperatureRejected(400, '{"error":{"message":"Unsupported value: \'temperature\' does not support 0.3 with this model. Only the default (1) value is supported."}}'),
+		{ value: 1 },
+	);
+	assert.deepEqual(temperatureRejected(400, '{"error":{"message":"temperature is not supported"}}'), { value: null });
+	assert.equal(temperatureRejected(401, subq), undefined);
+	assert.equal(temperatureRejected(400, '{"error":{"message":"This response_format type is unavailable now"}}'), undefined);
+
+	const temps: unknown[] = [];
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+		const body = JSON.parse(String(init?.body || '{}'));
+		temps.push(body.temperature);
+		if (body.temperature !== 1) return new Response(subq, { status: 400 });
+		return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+	}) as typeof fetch;
+	try {
+		const config = {
+			baseUrl: 'https://api.subq.ai/v1',
+			apiKey: 'test-key',
+			model: 'subq-savant-latest',
+			profile: 'openai' as const,
+			rowId: 'subq-savant-latest',
+			apiKeyEnv: 'SUBQ_API_KEY',
+		};
+		assert.equal(await openaiChatCompletions([{ role: 'user', content: 'hi' }], { config, temperature: 0 }), 'ok');
+		assert.deepEqual(temps, [0, 1]);
+		assert.equal(await openaiChatCompletions([{ role: 'user', content: 'hi' }], { config, temperature: 0.4 }), 'ok');
+		assert.deepEqual(temps, [0, 1, 1]);
 	} finally {
 		globalThis.fetch = originalFetch;
 	}
@@ -1203,4 +1251,42 @@ test('a model row saved as `koharu` before the rename is read, and rewritten, as
 	} finally {
 		store.writeModelOverlay(before);
 	}
+});
+
+test('model card reasoning level and output budget are saved and sent', async () => {
+	const { reasoningFields, requestedMaxTokens, openaiMaxTokens } = await import('../src/lib/server/openaiHttp');
+	const { normalizeGeneration } = await import('../src/lib/modelRegistry');
+	store.invalidateRegistryCache();
+	store.createRemoteHttpRow({ id: 'fw-ds', name: 'FW DeepSeek', slug: 'accounts/fireworks/routers/deepseek-v4p1-flash', baseUrl: 'https://api.fireworks.ai/inference/v1', apiKeyEnv: 'FIREWORKS_API_KEY' });
+	try {
+		assert.throws(() => store.updateRegistryRow('fw-ds', { generation: { reasoning: 'huge' as never } }), /Unknown reasoning level/);
+		assert.throws(() => store.updateRegistryRow('fw-ds', { generation: { minOutputTokens: 10 } }), /Output tokens/);
+		const saved = store.updateRegistryRow('fw-ds', { generation: { reasoning: 'low', minOutputTokens: 16000 } });
+		assert.deepEqual(saved.generation, { reasoning: 'low', minOutputTokens: 16000 });
+		store.invalidateRegistryCache();
+		assert.deepEqual(store.findRegistryRow('fw-ds')?.generation, { reasoning: 'low', minOutputTokens: 16000 }, 'survives a reload');
+		assert.equal(store.updateRegistryRow('fw-ds', { generation: {} }).generation, undefined, 'an empty choice clears it');
+	} finally {
+		store.removeOverlayRow('fw-ds');
+	}
+	assert.equal(normalizeGeneration({ reasoning: 'nope', minOutputTokens: 'x' }), undefined);
+
+	const fw = { baseUrl: 'https://api.fireworks.ai/inference/v1', model: 'accounts/fireworks/routers/deepseek-v4p1-flash', profile: 'openai' as const };
+	const image = { jsonMode: true, thinking: true, imageRequest: true };
+	assert.deepEqual(reasoningFields(fw, image), { reasoning_effort: 'none' }, 'default: off for image JSON');
+	assert.deepEqual(reasoningFields({ ...fw, generation: { reasoning: 'high' } }, image), { reasoning_effort: 'high' }, 'a card level wins');
+	const ds = { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', profile: 'openai' as const };
+	assert.deepEqual(reasoningFields({ ...ds, generation: { reasoning: 'low' } }, image), { thinking: { type: 'enabled' } });
+	assert.deepEqual(reasoningFields({ ...ds, generation: { reasoning: 'none' } }, { ...image, jsonMode: false, imageRequest: false }), { thinking: { type: 'disabled' } });
+	const local = { baseUrl: 'http://127.0.0.1:8080/v1', model: 'qwen', profile: 'llamacpp' as const };
+	assert.deepEqual(reasoningFields({ ...local, requestPreset: 'qwen-thinking' }, { jsonMode: false, thinking: false, imageRequest: false }),
+		{ chat_template_kwargs: { enable_thinking: false, reasoning_effort: 'none' } });
+	assert.deepEqual(reasoningFields({ ...local, generation: { reasoning: 'medium' } }, image),
+		{ chat_template_kwargs: { enable_thinking: true, reasoning_effort: 'medium' } });
+	assert.deepEqual(reasoningFields({ baseUrl: 'https://api.openai.com/v1', model: 'gpt', profile: 'openai' }, image), {});
+
+	assert.equal(requestedMaxTokens({}, 256), 256);
+	assert.equal(requestedMaxTokens({ generation: { minOutputTokens: 16000 } }, 256), 16000);
+	assert.equal(requestedMaxTokens({ generation: { minOutputTokens: 1024 } }, 12000), 12000, 'a task that needs more still gets it');
+	assert.equal(openaiMaxTokens(ds.baseUrl, requestedMaxTokens({ generation: { minOutputTokens: 16000 } })), 4096);
 });

@@ -1,8 +1,9 @@
 import { DEFAULT_CHAT_MODEL_ID } from '../modelDefaults';
-import { captureGeometry, applyPageGeometry, restoreGeometry, transformRaster, type PixelTransform, type GeometrySnapshot, type EdgeColors, type RasterBackground } from "./pageGeometry";
+import { captureGeometry, applyPageGeometry, restoreGeometry, transformRaster, type PixelTransform, type GeometrySnapshot, type GeometryOptions, type EdgeColors, type RasterBackground } from "./pageGeometry";
 import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
-import { copyFile, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { and, eq } from "drizzle-orm";
 import sharp from "sharp";
 import type {
@@ -33,7 +34,10 @@ import { qwen3VlReviewId } from "../qwenModels";
 import { regionAiSettings } from "../regionAi";
 import { seriesCreditsOf } from "./seriesCredits";
 import { preferences } from "./workflowService";
-import { getDoc, putDoc, readAsset } from "./workflowStore";
+import { getDoc, putDoc, readAsset, storeAsset } from "./workflowStore";
+import type { PageData } from "../workflow";
+import { localOperation } from "./localWorker";
+import { pageEditLocks } from "./pageEditLock";
 import type { Preferences } from "../workflow";
 import { popUndo, pushUndo, readUndoLog, pageUndoToken, type PageUndoOp } from "./pageUndo";
 import { listImages, listLines, toImage } from "./queries";
@@ -105,6 +109,7 @@ async function commitPixels(
   transform?: PixelTransform,
   background: RasterBackground = "#ffffff",
   description = 'Edit page artwork',
+  geometryOptions?: GeometryOptions,
 ): Promise<ImageRow> {
   const geometry = transform ? await captureGeometry(ctx.episode.id, img.id) : undefined;
   if (undo) {
@@ -131,7 +136,7 @@ async function commitPixels(
   const row = await db.select().from(images).where(eq(images.id, img.id)).get();
   if (!row) throw new PageEditError("Image not found", 404);
   const image = toImage(row);
-  if (transform && geometry) await applyPageGeometry(ctx.episode.id, img, image, geometry, transform, background);
+  if (transform && geometry) await applyPageGeometry(ctx.episode.id, img, image, geometry, transform, background, geometryOptions);
   broadcast(ctx.episode.id, { type: "image:upsert", image });
   return image;
 }
@@ -378,6 +383,51 @@ export async function scalePageToWidth(
   return commitPixels(ctx, img, bytes, opts.undo !== false, transform, "#ffffff", 'Scale page width');
 }
 
+/**
+ * Prepare › Normalize widths: scale every page that is not `width` wide to that width, keeping
+ * its aspect ratio, for chapters where some pages arrived upscaled (or shrunk). Regions, masks,
+ * cleaning and lettering move with the pixels, as in a resize. Lettering DPI is left alone, so a
+ * point size covers the same pixels on every page once they match. One Undo page edit.
+ * `imageIds` limits it to the pages the preview showed.
+ */
+export async function normalizePageWidths(ctx: Ctx, width: unknown, imageIds?: string[]): Promise<{ images: ImageRow[]; changed: string[] }> {
+  const target = Number(width);
+  const imgs = await listImages(ctx.episode.id);
+  if (!Number.isInteger(target) || target < 32 || target > 20000) throw new PageEditError("Choose a page width to keep");
+  if (!imgs.some((img) => img.width === target)) throw new PageEditError(`No page in this chapter is ${target} px wide`, 409);
+  const targets = imgs.filter((img) => img.width !== target && (!imageIds?.length || imageIds.includes(img.id)));
+  if (!targets.length) throw new PageEditError(`Every page is already ${target} px wide`, 409);
+  const next = new Map<string, ImageRow>();
+  const geometry: Record<string, GeometrySnapshot> = {};
+  const changed: string[] = [];
+  try {
+    for (const img of targets) {
+      await backupWorking(ctx, img);
+      geometry[img.id] = await captureGeometry(ctx.episode.id, img.id);
+      changed.push(img.id);
+      next.set(img.id, await scalePageToWidth(ctx, img, target, { undo: false }));
+    }
+  } finally {
+    // Pages already scaled keep one undo entry, even when a later page failed.
+    if (changed.length)
+      await pushUndo(ctx.series.slug, ctx.episode.slug, {
+        type: "pixels",
+        imageId: changed[0],
+        imageIds: changed,
+        geometry,
+        description: `Normalize page widths to ${target} px`,
+      });
+  }
+  void logActivity({
+    seriesId: ctx.series.id,
+    episodeId: ctx.episode.id,
+    userId: ctx.user.id,
+    action: "normalized_page_widths",
+    payload: { width: target, pages: changed.length },
+  });
+  return { images: imgs.map((img) => next.get(img.id) ?? img), changed };
+}
+
 export async function autoCropPages(
   ctx: Ctx,
   imageIds?: string[],
@@ -489,6 +539,133 @@ export async function autoAlignPages(ctx: Ctx): Promise<ImageRow[]> {
     payload: { width: targetW, height: targetH },
   });
   return imgs.map((img) => next.get(img.id) ?? img);
+}
+
+export const UPSCALE_SCALES = [1, 2, 4] as const;
+export type UpscaleScale = (typeof UPSCALE_SCALES)[number];
+// On globalThis, like reslice's: a second bundling pass can duplicate module state.
+const upscaleAborts = ((globalThis as typeof globalThis & { __scanUpscale?: Map<string, AbortController> }).__scanUpscale ??= new Map());
+
+/**
+ * Prepare › Upscale pages: FBCNN JPEG cleanup, then the anime upscaler, kept at 4x or
+ * reduced to 2x or the page's own size. Regions, lettering, masks and edit history
+ * move with the pixels as in a resize; the page's current artwork (raw, prepared and
+ * cleaned) is upscaled too, older history is resampled. Lettering DPI scales with the
+ * page so point sizes keep their size on the page. One Undo page edit restores it all.
+ */
+export async function upscalePages(
+  ctx: Ctx,
+  scale: UpscaleScale,
+  opts: { imageIds?: string[]; jobId?: string; abort?: AbortSignal } = {},
+): Promise<ImageRow[]> {
+  if (scale !== 1 && preferences(ctx.episode.id, ctx.series.id).dpi)
+    throw new PageEditError("This chapter has a fixed DPI. Clear it in the chapter defaults before upscaling, or the lettering would shrink.", 409);
+  const imgs = await listImages(ctx.episode.id);
+  const targets = opts.imageIds?.length ? imgs.filter((i) => opts.imageIds!.includes(i.id)) : imgs;
+  const dir = await mkdtemp(join(tmpdir(), "komatose-upscale-"));
+  const geometry: Record<string, GeometrySnapshot> = {};
+  const changed: string[] = [];
+  const next = new Map<string, ImageRow>();
+  const upscale = async (bytes: Buffer) => {
+    const input = join(dir, "in.png"), out = join(dir, "out.png");
+    await writeFile(input, await sharp(bytes).png().toBuffer());
+    await localOperation({ cmd: "upscale", path: input, out, scale }, opts.abort);
+    return readFile(out);
+  };
+  const samePixels = async (a: Buffer, b: Buffer) => {
+    const [x, y] = await Promise.all([a, b].map((bytes) => sharp(bytes).removeAlpha().raw().toBuffer()));
+    return x.equals(y);
+  };
+  try {
+    for (const [index, img] of targets.entries()) {
+      opts.abort?.throwIfAborted();
+      if (opts.jobId) updateJob(opts.jobId, "running", { message: `Upscaling page ${index + 1} of ${targets.length}…`, completed: index, total: targets.length });
+      const raw = await readWorkingOrOrig(ctx.series.slug, ctx.episode.slug, img.filename);
+      if (!raw) throw new PageEditError(`Missing source: ${img.originalName}`, 404);
+      const meta = await sharp(raw).metadata();
+      const width = meta.width || img.width, height = meta.height || img.height;
+      await backupWorking(ctx, img);
+      geometry[img.id] = await captureGeometry(ctx.episode.id, img.id);
+      changed.push(img.id);
+      if (isCreditsPage(img)) {
+        // The group's own credits artwork is clean; it only needs to match the new width.
+        next.set(img.id, scale === 1 ? img : await scalePageToWidth(ctx, img, width * scale, { undo: false }));
+        continue;
+      }
+      const bytes = await upscale(raw);
+      const page = getDoc<PageData>(`page:${img.id}`, {}).data;
+      const assets = new Map<string, string>();
+      for (const key of ["prepared", "original", "cleanBase", "cleaned"] as const) {
+        const asset = page[key];
+        if (!asset || assets.has(asset)) continue;
+        const art = await readAsset(asset);
+        assets.set(asset, await storeAsset(await samePixels(art, raw) ? bytes : await upscale(art)));
+      }
+      const transform: PixelTransform = { sx: scale, sy: scale, dx: 0, dy: 0, width: width * scale, height: height * scale };
+      next.set(img.id, await commitPixels(ctx, img, bytes, false, transform, "#ffffff", "Upscale pages", { assets, dpiScale: scale }));
+      if (opts.jobId) pageResult(opts.jobId, img.id, "completed");
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    // Pages already written keep one undo entry, even when a later page failed.
+    if (changed.length)
+      await pushUndo(ctx.series.slug, ctx.episode.slug, {
+        type: "pixels",
+        imageId: changed[0],
+        imageIds: changed,
+        geometry,
+        description: scale === 1 ? "Clean up pages" : `Upscale pages ×${scale}`,
+      });
+  }
+  void logActivity({
+    seriesId: ctx.series.id,
+    episodeId: ctx.episode.id,
+    userId: ctx.user.id,
+    action: "upscaled_pages",
+    payload: { scale, pages: changed.length },
+  });
+  return imgs.map((img) => next.get(img.id) ?? img);
+}
+
+/** Upscaling a chapter takes seconds a page, so it runs as a job with the page-edit lock held. */
+export function startUpscalePages(ctx: Ctx, scale: unknown, imageIds?: string[]) {
+  const factor = Number(scale) as UpscaleScale;
+  if (!UPSCALE_SCALES.includes(factor)) throw new PageEditError("Upscale by 1, 2 or 4");
+  const blocking = sqlite
+    .prepare("SELECT kind,state FROM workflow_jobs WHERE episode_id=? AND state IN ('running','queued','cancelling') LIMIT 1")
+    .get(ctx.episode.id) as { kind: string; state: string } | undefined;
+  if (blocking)
+    throw new PageEditError(`Wait for active chapter jobs to finish before upscaling (${blocking.kind}: ${blocking.state})`, 409);
+  const jobId = createJob(ctx.episode.id, "upscale", { scale: factor, imageIds });
+  pageEditLocks.add(ctx.episode.id);
+  const abort = new AbortController();
+  upscaleAborts.set(ctx.episode.id, abort);
+  updateJob(jobId, "running", { message: "Loading the upscaler…", completed: 0, total: 0 });
+  void (async () => {
+    try {
+      await runWithJob({ jobId, step: "upscale" }, async () => {
+        const images = await upscalePages(ctx, factor, { imageIds, jobId, abort: abort.signal });
+        const count = imageIds?.length ?? images.length;
+        updateJob(jobId, "completed", {
+          message: factor === 1 ? `Cleaned up ${count} pages at their own size.` : `Upscaled ${count} pages ×${factor}.`,
+          completed: count,
+          total: count,
+        });
+      });
+    } catch (e) {
+      updateJob(jobId, abort.signal.aborted ? "cancelled" : "failed",
+        { message: abort.signal.aborted ? "Cancelled. Pages already upscaled can be restored with Undo page edit." : e instanceof Error ? e.message : String(e) },
+        e instanceof Error ? e.message : String(e));
+    } finally {
+      pageEditLocks.delete(ctx.episode.id);
+      upscaleAborts.delete(ctx.episode.id);
+    }
+  })();
+  return { jobId };
+}
+
+export function cancelUpscalePages(episodeId: string) {
+  upscaleAborts.get(episodeId)?.abort();
 }
 
 export async function addSeriesCredits(ctx: Ctx): Promise<{ images: ImageRow[]; added: number }> {

@@ -6,7 +6,8 @@
  * Every page Transcribe detects keeps each detector's raw boxes (see detectionLog.ts). This
  * replays them through the fusion rules with stricter thresholds and scores each variant
  * against the regions you kept on pages marked done (--all: every detected page). Nothing is
- * changed; apply a threshold you like in FUSION in src/lib/server/detectFusion.ts.
+ * changed. "RT-DETR boxes need a second detector" is a series setting (Transcribe → Text
+ * detection); apply a threshold you like in FUSION in src/lib/server/detectFusion.ts.
  *
  * "False positives" are regions the reader would not have filtered, which you then had to
  * delete or ignore; "found" are regions you kept; "missed" are kept regions no detection made.

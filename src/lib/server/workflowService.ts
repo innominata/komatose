@@ -1,4 +1,5 @@
 import { charRunFonts } from "../charStyles";
+import { directorUnresolvedNote } from "../directorNotes";
 import { censorDocId, type CensorData } from "../censor";
 import { deleteRegions, deletedRegionPages, lastDeletion } from "./regionTrash";
 import { maskInputs, currentMaskDiagnostics } from "../maskDiagnostics";
@@ -6,6 +7,7 @@ import { sfxEnglishChoices } from "../sfx";
 import { isSourceSuggestion } from "../regionAi";
 import { automaticRegionPolygon, bubbleFitPoints } from "../regionGeometry";
 import { contrastingText } from "./textContrast";
+import { clampDetectConf, detectorSetupId, parseDetectorSetup } from "../detectorSetup";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { and, eq } from "drizzle-orm";
@@ -190,6 +192,10 @@ export function preferences(episodeId: string, seriesId: string): Preferences {
     direction: s.direction ?? DEFAULT_PREFERENCES.direction,
     pageMode: s.pageMode === "strip" ? "strip" : "pages",
     regionAi: s.regionAi ?? c.regionAi,
+    rtdetrNeedsSecondOpinion: s.rtdetrNeedsSecondOpinion === true,
+    // Series settings; a chapter copy only remains from before they were.
+    detectorSetup: s.detectorSetup ?? c.detectorSetup,
+    detectConf: s.detectConf ?? c.detectConf,
     regionKinds: s.regionKinds,
     style: { ...s.style },
     styles: Object.fromEntries(
@@ -506,6 +512,72 @@ export function saveSeriesReadingPreferences(
   return doc;
 }
 
+/** Series detection choices that apply to every chapter's Transcribe. */
+export function saveSeriesDetectionPreferences(
+  seriesId: string,
+  expectedRevision: number,
+  input: { rtdetrNeedsSecondOpinion?: unknown; detectorSetup?: unknown; detectConf?: unknown },
+) {
+  const keys = ["rtdetrNeedsSecondOpinion", "detectorSetup", "detectConf"];
+  if (Object.keys(input).some((key) => !keys.includes(key)))
+    throw new WorkflowError("Save series detection settings separately from other settings");
+  let setupId: string | null | undefined;
+  if ("detectorSetup" in input) {
+    if (input.detectorSetup == null || input.detectorSetup === "") setupId = null;
+    else {
+      const setup = parseDetectorSetup(input.detectorSetup);
+      if (!setup) throw new WorkflowError("Invalid detector setup");
+      setupId = detectorSetupId(setup);
+    }
+  }
+  let conf: number | null | undefined;
+  if ("detectConf" in input) {
+    if (input.detectConf == null || input.detectConf === "") conf = null;
+    else {
+      conf = clampDetectConf(input.detectConf) ?? undefined;
+      if (conf === undefined) throw new WorkflowError("Invalid detection confidence");
+    }
+  }
+  const chapters = sqlite.prepare("SELECT id FROM episodes WHERE series_id=?").all(seriesId) as { id: string }[];
+  const doc = sqlite.transaction(() => {
+    const current = getDoc<Partial<Preferences>>(`series:${seriesId}`, {});
+    const data = { ...current.data };
+    if ("rtdetrNeedsSecondOpinion" in input) {
+      if (input.rtdetrNeedsSecondOpinion === true) data.rtdetrNeedsSecondOpinion = true;
+      else delete data.rtdetrNeedsSecondOpinion;
+    }
+    if (setupId !== undefined) {
+      if (setupId) data.detectorSetup = setupId;
+      else delete data.detectorSetup;
+    }
+    if (conf !== undefined) {
+      if (conf != null) data.detectConf = conf;
+      else delete data.detectConf;
+    }
+    const saved = putDoc(null, current.id, data, expectedRevision);
+    // Chapters saved before these were series settings drop their own copy,
+    // so the series choice (or the admin default) is what every chapter runs.
+    if (setupId !== undefined || conf !== undefined) {
+      for (const chapter of chapters) {
+        const own = getDoc<Partial<Preferences>>(`chapter:${chapter.id}`, {});
+        const next = { ...own.data };
+        if (setupId !== undefined) {
+          delete next.detectorSetup;
+          delete next.detector;
+        }
+        if (conf !== undefined) delete next.detectConf;
+        if (Object.keys(next).length !== Object.keys(own.data).length)
+          putDoc(chapter.id, own.id, next, own.revision);
+      }
+    }
+    sqlite.prepare("UPDATE episodes SET revision=revision+1 WHERE series_id=?").run(seriesId);
+    return saved;
+  })();
+  for (const chapter of chapters)
+    broadcast(chapter.id, { type: "workflow:changed", id: doc.id, revision: doc.revision });
+  return doc;
+}
+
 export function resetRegionStyles(
   episodeId: string,
   opts: { imageId?: string; clearChapter?: boolean } = {},
@@ -756,6 +828,8 @@ export function readiness(
         add("translation", "English translation is missing");
       if (line.status !== "approved")
         add("review", "Approve the English translation");
+      if (directorUnresolvedNote(line, rendering))
+        add("director-unresolved", "Director couldn't apply the saved proofread here; enter the text by hand");
       const region = getDoc<RegionData>(`region:${line.id}`, {}).data;
       if (!region.geometryApproved)
         add("geometry", "Approve the bubble interior or text box");

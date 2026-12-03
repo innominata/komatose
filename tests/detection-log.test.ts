@@ -125,3 +125,41 @@ test('tuning replays the recorded boxes and finds the threshold that drops the f
 	assert.equal(results[0].variant.label, 'ctd alone ≥ 0.7');
 	assert.deepEqual([results[0].score.found, results[0].score.falsePositives], [2, 0]);
 });
+
+test('a series can require a second detector for RT-DETR boxes, whatever their score', () => {
+	const face = { cls: 'text_bubble', score: 0.84, box: [100, 100, 220, 260] as [number, number, number, number] };
+	const speech = { cls: 'text_bubble', score: 0.9, box: [400, 100, 500, 200] as [number, number, number, number] };
+	const outputs = { rtdetr: [face, speech], ctd: [{ cls: 'text', score: 0.8, box: [402, 102, 498, 198] as [number, number, number, number] }] };
+	assert.equal(composeDetections(outputs, 1000, 1000).length, 2, 'a confident lone RT-DETR box stands by default');
+	const strict = composeDetections(outputs, 1000, 1000, { rtdetrAlone: false });
+	assert.equal(strict.length, 1);
+	assert.deepEqual(strict[0].provenance?.sources, ['rtdetr', 'ctd'], 'the box CTD agrees with stays');
+	// With RT-DETR as the only box detector, the lettering mask can still vouch for it.
+	const masked = composeDetections({
+		rtdetr: [face, speech],
+		'sam-ts-l': [{ cls: 'text', score: 0.8, box: [405, 105, 495, 195], fill: 0.2, stroke: 4 }],
+	}, 1000, 1000, { rtdetrAlone: false });
+	assert.deepEqual(masked.map((r) => r.provenance?.sources), [['rtdetr', 'sam-ts-l']]);
+});
+
+test('tuning tries the second-detector rule, and replays a run with the rule it ran with', async () => {
+	const { tuneFusion, tuningPages, scorePages } = await import('../src/lib/server/detectionTuning');
+	sqlite.prepare("INSERT INTO images(id,episode_id,filename,original_name,width,height,created_at) VALUES('f','e','f.png','f.png',1000,1000,3)").run();
+	const outputs = {
+		rtdetr: [{ cls: 'text_bubble', score: 0.95, box: [100, 100, 220, 260] }, { cls: 'text_bubble', score: 0.9, box: [400, 100, 500, 200] }],
+		ctd: [{ cls: 'text', score: 0.8, box: [402, 102, 498, 198] }],
+	};
+	recordDetectionRun({ seriesId: 's', episodeId: 'e', imageId: 'f', setup: 'ctd', width: 1000, height: 1000, outputs: outputs as never });
+	sqlite.prepare("INSERT INTO lines(id,episode_id,image_id,body,x,y,w,h,source_state,updated_at) VALUES('f1','e','f','',0.4,0.1,0.1,0.1,'readable',1)").run();
+	sqlite.prepare("INSERT INTO workflow_docs(id,episode_id,revision,data,undo,redo,updated_at) VALUES('page:f','e',1,?,'[]','[]',1)")
+		.run(JSON.stringify({ completed: { translate: 'x' } }));
+	const pages = tuningPages('s').filter((p) => p.imageId === 'f');
+	const { baseline, results } = tuneFusion(pages);
+	assert.equal(baseline.falsePositives, 1, 'the 0.95 face passes every lone-box threshold');
+	const rule = results.find((r) => r.variant.rtdetrAlone === false)!;
+	assert.deepEqual([rule.score.found, rule.score.falsePositives], [1, 0]);
+	assert.equal(results[0], rule, 'the best change');
+	// A run made with the rule on replays with it on.
+	sqlite.prepare("UPDATE detection_runs SET fusion=? WHERE image_id='f'").run(JSON.stringify({ rtdetrAlone: false }));
+	assert.equal(scorePages(tuningPages('s').filter((p) => p.imageId === 'f')).falsePositives, 0);
+});

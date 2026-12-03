@@ -66,6 +66,36 @@ try {
   const text = await csv.text();
   expect(text.split('\n')[0]).toContain('detectors,detector_scores,outcome');
   expect(text).toContain('ctd,ctd=0.64,removed');
+
+  const openDetectionSettings = async () => {
+    await page.getByRole('group', { name: 'Run on' }).getByRole('button', { name: 'Whole chapter', exact: true }).click();
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await page.getByRole('button', { name: 'Text detection', exact: true }).click();
+  };
+  // The series rule from Transcribe → Settings → Text detection is saved on the series.
+  const url = `${base}/api/episodes/fixture-episode/workflow`;
+  const seriesRule = async () => (await (await context.request.get(url)).json()).seriesDefaults.data.rtdetrNeedsSecondOpinion;
+  // A fresh dev server may reload the editor once while it optimises dependencies.
+  const openEditor = async () => {
+    await page.goto(`${base}/series/fixture-series/episodes/fixture-episode`);
+    await page.waitForLoadState('networkidle');
+    await expect(page.locator('.pages > button').first()).toBeVisible({ timeout: 60000 });
+    await page.getByRole('navigation', { name: 'Chapter workflow' }).getByRole('button', { name: 'Translate', exact: true }).click();
+    await page.locator('.pages > button').first().click();
+  };
+  await openEditor();
+  await openDetectionSettings();
+  const rule = page.locator('[data-find="rtdetr-second-opinion"]');
+  await expect(rule).not.toBeChecked();
+  await rule.check();
+  await expect.poll(seriesRule).toBe(true);
+  await expect.poll(async () => (await (await context.request.get(url)).json()).preferences.rtdetrNeedsSecondOpinion).toBe(true);
+  await page.screenshot({ path: `${shots}/rtdetr-second-opinion.png` });
+  await openEditor();
+  await openDetectionSettings();
+  await expect(page.locator('[data-find="rtdetr-second-opinion"]')).toBeChecked();
+  await page.locator('[data-find="rtdetr-second-opinion"]').uncheck();
+  await expect.poll(seriesRule).toBeUndefined();
   expect(errors).toEqual([]);
   console.log('Detection report: ok');
 } finally {

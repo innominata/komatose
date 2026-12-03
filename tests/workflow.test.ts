@@ -2730,6 +2730,14 @@ test("character styles paint per glyph and become PSD style runs; path text expo
   assert.ok(ruledLayout.rows.length >= 2, "the text spills onto a second line");
   assert.deepEqual(ruledLayout.rows.map((r) => r.path), ruledLayout.rows.map((_, k) => k));
   assert.equal(ruledLayout.rows.map((r) => r.text).join(" "), longLine.body);
+  assert.doesNotMatch(ruledLayout.svg, /matrix\([^)]*\) skewX/, "no path skew unless asked");
+  // Skew H slants each letter against its own line; the path itself, and so the line
+  // breaks, stay as they were.
+  const slanted: RegionData = { ...ruledData, style: { ...ruledData.style!, skewX: -20, rotation: 15 } };
+  const slantedLayout = await fitText(longLine, slanted, img, slanted.style!, 72);
+  assert.deepEqual(slantedLayout.rows.map((r) => r.text), ruledLayout.rows.map((r) => r.text));
+  assert.match(slantedLayout.svg, /matrix\([^)]*\) skewX\(-20\) translate/);
+  assert.ok(!slantedLayout.svg.includes("rotate("), "rotation still does not apply on a path");
   const paragraphs = await fitText({ ...longLine, body: "first\n\nthird" }, ruledData, img, ruledData.style!, 72);
   assert.deepEqual(paragraphs.rows.map((r) => [r.path, r.text]), [[0, "first"], [2, "third"]]);
   const ruledPage = { ...page(ruledData, ruledLayout), regions: [{ line: longLine, data: { ...ruledData, layout: ruledLayout }, revision: 1 }] };
@@ -4062,6 +4070,50 @@ test("auto-align padding uses white for mixed edges and preserves each solid edg
   }
 });
 
+test("normalize widths scales the odd pages to the kept width, moves their regions, and undoes as one edit", async () => {
+  const { normalizePageWidths, undoPageOp } = await import("../src/lib/server/pageEdit");
+  const epId = "normw-e", slug = "normw";
+  sqlite.prepare("INSERT INTO episodes(id,series_id,slug,title,created_at,updated_at) VALUES(?,?,?,?,1,1)")
+    .run(epId, series.id, slug, "Normalize");
+  const ctx = { series, episode: (await getEpisode(epId))!, user: { id: "u", username: "test", role: "admin" as const } };
+  const sizes = [[72, 200], [200, 500], [72, 180], [200, 300]];
+  const originals = new Map<string, Buffer>();
+  try {
+    for (const [index, [width, height]] of sizes.entries()) {
+      const raw = await sharp({ create: { width, height, channels: 3, background: { r: 40 + index * 30, g: 90, b: 160 } } }).png().toBuffer();
+      const id = `normw-${index}`;
+      originals.set(id, raw);
+      const saved = await saveImageFile({ seriesSlug: series.slug, episodeSlug: slug, sortOrder: index,
+        originalName: `${id}.png`, bytes: raw, mime: "image/png" });
+      await db.insert(schema.images).values({ ...saved, id, episodeId: epId, originalName: `${id}.png`, sortOrder: index, createdAt: 1, updatedAt: 1 });
+    }
+    const original = await db.select().from(schema.lines).get();
+    await db.insert(schema.lines).values({ ...original!, id: "normw-line", episodeId: epId, imageId: "normw-1", x: 0.25, y: 0.5, w: 0.5, h: 0.1 });
+
+    await assert.rejects(normalizePageWidths(ctx, 100), /No page in this chapter is 100 px wide/);
+    const { images, changed } = await normalizePageWidths(ctx, 72);
+    assert.deepEqual(changed, ["normw-1", "normw-3"]);
+    assert.deepEqual(images.map((img) => [img.width, img.height]), [[72, 200], [72, 180], [72, 180], [72, 108]]);
+    for (const img of images) {
+      const meta = await sharp((await readWorkingOrOrig(series.slug, slug, img.filename))!).metadata();
+      assert.deepEqual([meta.width, meta.height], [img.width, img.height], img.id);
+    }
+    // Regions are stored relative to the page, so they keep their place on it.
+    const line = (await listLines(epId)).find((l) => l.id === "normw-line")!;
+    assert.ok(Math.abs(line.x! - 0.25) < 1e-6 && Math.abs(line.y! - 0.5) < 1e-6 && Math.abs(line.w! - 0.5) < 1e-6);
+    // The kept pages are left as they were.
+    assert.deepEqual(await readWorkingOrOrig(series.slug, slug, images[0].filename), originals.get("normw-0"));
+    await assert.rejects(normalizePageWidths(ctx, 72), /already 72 px wide/);
+
+    await undoPageOp(ctx);
+    const restored = await listImages(epId);
+    assert.deepEqual(restored.map((img) => [img.width, img.height]), sizes);
+    for (const img of restored) assert.deepEqual(await readWorkingOrOrig(series.slug, slug, img.filename), originals.get(img.id));
+  } finally {
+    sqlite.prepare("DELETE FROM episodes WHERE id=?").run(epId);
+  }
+});
+
 test("English dash normalization covers inserts, edits and suggestions without changing source text", async () => {
   const { normalizeTranslation, TRANSLATION_DASHES } = await import("../src/lib/translationText");
   assert.equal(normalizeTranslation(TRANSLATION_DASHES.join("")), "-".repeat(TRANSLATION_DASHES.length));
@@ -5238,13 +5290,37 @@ test("reslice detects only full-width solid-color bands, including black and col
     { top: 10, bottom: 20, y: 15 }, { top: 30, bottom: 40, y: 35 },
     { top: 50, bottom: 60, y: 55 },
   ]);
-  // Even a single contrasting ink pixel invalidates a row, including at either edge.
+  // An ink pixel that changes from row to row breaks the run, even in the edge fringe.
   for (const x of [0, 1601, width - 1]) {
     const ink = Buffer.alloc(width * 20 * 3, 255);
-    for (let y = 0; y < 20; y++) ink[(y * width + x) * 3] = 0;
+    for (let y = 0; y < 20; y += 2) ink[(y * width + x) * 3] = 0;
     assert.deepEqual(findSolidRowBands(ink, width, 20, 3), []);
   }
   // A vertical gradient is not a solid-color band either.
+  const gradient = Buffer.alloc(width * 20 * 3);
+  for (let y = 0; y < 20; y++) gradient.fill(y * 10, y * width * 3, (y + 1) * width * 3);
+  assert.deepEqual(findSolidRowBands(gradient, width, 20, 3), []);
+});
+
+test("reslice cuts through rows that repeat, like a dark gutter with a constant fringe down one side", async () => {
+  const { findSolidRowBands } = await import("../src/lib/server/reslice");
+  const width = 720, height = 60;
+  const raw = Buffer.alloc(width * height * 3, 44);
+  for (let y = 0; y < height; y++) {
+    // A fringe down the right edge, the same in every row, so no row is one colour.
+    for (let x = width - 6; x < width; x++) raw.fill(30 + (x % 3) * 9, (y * width + x) * 3, (y * width + x + 1) * 3);
+    // JPEG-like noise of a level or two.
+    raw[(y * width + (y * 37) % (width - 6)) * 3 + 1] += y % 3;
+    // Artwork above and below the gutter changes every row.
+    if (y < 15 || y >= 45) for (let x = 100; x < 400; x++) raw[(y * width + x) * 3] = (x * 7 + y * 13) % 256;
+  }
+  // The first gutter row differs from the art above it, so the run starts one row down.
+  assert.deepEqual(findSolidRowBands(raw, width, height, 3), [{ top: 16, bottom: 45, y: 31 }]);
+  // A constant line away from the edges is artwork, such as a panel border: never cut through it.
+  const line = Buffer.from(raw);
+  for (let y = 0; y < height; y++) line.fill(200, (y * width + 360) * 3, (y * width + 361) * 3);
+  assert.deepEqual(findSolidRowBands(line, width, height, 3), []);
+  // A vertical gradient still is not a gutter: each row differs too much from the last.
   const gradient = Buffer.alloc(width * 20 * 3);
   for (let y = 0; y < 20; y++) gradient.fill(y * 10, y * width * 3, (y + 1) * width * 3);
   assert.deepEqual(findSolidRowBands(gradient, width, 20, 3), []);

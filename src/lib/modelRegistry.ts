@@ -108,6 +108,36 @@ export type ModelHttpConfig = {
 	apiKeyEnv: string;
 };
 
+/** How hard a reasoning model thinks. Unset leaves the app's own choice per request. */
+export const REASONING_LEVELS = ['none', 'low', 'medium', 'high', 'max'] as const;
+export type ReasoningLevel = (typeof REASONING_LEVELS)[number];
+export const MIN_OUTPUT_TOKENS = 256;
+export const MAX_OUTPUT_TOKENS = 131072;
+
+/** Per-model request settings an operator sets on the model card. */
+export type ModelGeneration = {
+	/** Every request asks for at least this many output tokens (thinking included). */
+	minOutputTokens?: number;
+	reasoning?: ReasoningLevel;
+};
+
+/** Keeps the valid parts; undefined when nothing is set. Throws on a bad value when `strict`. */
+export function normalizeGeneration(value: unknown, strict = false): ModelGeneration | undefined {
+	if (!value || typeof value !== 'object') return undefined;
+	const raw = value as Record<string, unknown>;
+	const out: ModelGeneration = {};
+	if (raw.minOutputTokens != null && raw.minOutputTokens !== '') {
+		const n = Number(raw.minOutputTokens);
+		if (Number.isInteger(n) && n >= MIN_OUTPUT_TOKENS && n <= MAX_OUTPUT_TOKENS) out.minOutputTokens = n;
+		else if (strict) throw Object.assign(new Error(`Output tokens must be a whole number from ${MIN_OUTPUT_TOKENS} to ${MAX_OUTPUT_TOKENS}`), { status: 400 });
+	}
+	if (raw.reasoning != null && raw.reasoning !== '') {
+		if ((REASONING_LEVELS as readonly unknown[]).includes(raw.reasoning)) out.reasoning = raw.reasoning as ReasoningLevel;
+		else if (strict) throw Object.assign(new Error('Unknown reasoning level'), { status: 400 });
+	}
+	return Object.keys(out).length ? out : undefined;
+}
+
 export type ProbeSample = {
 	operation: ProviderOperation;
 	ok: boolean;
@@ -142,6 +172,7 @@ export type ModelRow = {
 	http?: ModelHttpConfig;
 	managedLaunch?: ManagedLaunch | null;
 	requestPreset?: RequestPreset;
+	generation?: ModelGeneration;
 	suggestions?: { knownGood?: ProviderOperation[] };
 	seeded: boolean;
 	operationsLocked: boolean;
@@ -496,6 +527,7 @@ function mergeSeedWithOverlay(seed: ModelRow, extra: Partial<ModelRow>): ModelRo
 	if (typeof extra.slug === 'string' && extra.slug.trim()) next.slug = extra.slug.trim();
 	if (typeof extra.disabled === 'boolean') next.disabled = extra.disabled;
 	if (typeof extra.autoRun === 'boolean') next.autoRun = extra.autoRun;
+	if ('generation' in extra) next.generation = normalizeGeneration(extra.generation);
 	if (Array.isArray(extra.roles)) next.roles = extra.roles.filter(validRole);
 	// Seeded models are task-agnostic: a saved overlay can no longer put a task
 	// box back on one. The per-task test decides what it can do.
@@ -570,6 +602,7 @@ function overlayRowFromPartial(extra: Partial<ModelRow> & { id: string }, taken:
 			: undefined,
 		managedLaunch: extra.managedLaunch,
 		requestPreset: extra.requestPreset === 'qwen-thinking' ? 'qwen-thinking' : 'generic',
+		generation: normalizeGeneration(extra.generation),
 		seeded: false,
 		operationsLocked,
 		disabled: extra.disabled === true,

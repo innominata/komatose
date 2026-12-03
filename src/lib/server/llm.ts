@@ -5,7 +5,7 @@ import { sfxTranslateHit, withSfxGlossary } from '../sfx';
 import { translateWithSpecialist } from './specialistTranslation';
 import { LINE_TYPES, LINE_TYPE_LABELS, type LineType, type OcrLang } from '../types';
 import { appendJobLog, jobContext, sanitizeLlmMessages, summarizeModelOutput } from './jobs';
-import { currentAssistantHttp, openaiChatCompletions, withSchemaInstructions } from './openaiHttp';
+import { currentAssistantHttp, messagesHaveImages, openaiChatCompletions, reasoningFields, requestedMaxTokens, withSchemaInstructions } from './openaiHttp';
 
 const TILE_TIMEOUT_MS = 10 * 60 * 1000;
 const SWAP_RETRY_MS = 8000;
@@ -472,11 +472,14 @@ export async function chatCompletions(
 		model: opts.model || cfg.model,
 		messages,
 		temperature: opts.temperature ?? 0.3,
-		max_tokens: opts.maxTokens ?? 8192,
+		max_tokens: override ? requestedMaxTokens(override, opts.maxTokens) : opts.maxTokens ?? 8192,
 		cache_prompt: true,
 
 	};
-	if (override?.requestPreset === 'qwen-thinking') body.chat_template_kwargs = { enable_thinking: thinking, reasoning_effort: thinking ? 'medium' : 'none' };
+	if (override) Object.assign(body, reasoningFields(
+		{ ...override, model: String(body.model) },
+		{ jsonMode: !!opts.schema, thinking, imageRequest: messagesHaveImages(messages) },
+	));
 	if (opts.schema) body.response_format = opts.schema;
 
 	const request = sanitizeLlmMessages(messages);

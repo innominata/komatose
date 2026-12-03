@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { directorUnresolvedNote } from "$lib/directorNotes";
   import { WAND_GROW_DEFAULT, WAND_TOLERANCE_DEFAULT } from "$lib/maskWand";
   import { rampDragPoint, rampGeometry } from "$lib/sizeRamp";
   import { PAGE_FILE_ACCEPT, expandPageFiles, isPageFile, isZipFile } from "$lib/pageFiles";
@@ -39,6 +40,7 @@
   import { type PaletteId } from "./ToolPalette.svelte";
   import JobsPanel from "./JobsPanel.svelte";
   import DirectorPanel from './DirectorPanel.svelte';
+  import NormalizeWidthsDialog from "./workflow/NormalizeWidthsDialog.svelte";
   import BoundaryDialog from './workflow/BoundaryDialog.svelte';
   import DirectorWarnings from './workflow/DirectorWarnings.svelte';
   import DirectorMemory from './DirectorMemory.svelte';
@@ -185,7 +187,7 @@
     gpu?: { mode: string; label?: string; llm?: string; ocr?: string; cleaning?: string };
     credits?: SeriesCredits;
     detectorDefaults?: DetectorDefaults;
-    detection?: { setup: DetectorSetupConfig; conf: number; source: "request" | "chapter" | "default"; skipped: string[] };
+    detection?: { setup: DetectorSetupConfig; conf: number; source: "request" | "series" | "chapter" | "default"; skipped: string[] };
     /** The newest region deletion Undo can restore. */
     deletion?: { id: string; label: string; count: number; at: number } | null;
     deletedRegionPages?: string[];
@@ -227,6 +229,7 @@
   function changePageAssets(placements:PlacedAsset[]){if(!page||!pageDoc||!canClean||busy)return;saves.queue(`page-assets:${page.id}`,{placements},pageDoc.revision,200);}
   function insertPageAsset(a:CleanAsset,x?:number,y?:number){if(!page||!canClean||busy)return;openAssetsTab();const scale=Math.min(1,page.width*.6/a.width,page.height*.5/a.height);const id=crypto.randomUUID();selectedAssetId=id;changePageAssets([...pageAssets,{...a,id,assetId:a.id,x:x??page.width/2,y:y??page.height/2,width:a.width*scale,height:a.height*scale,rotation:0,opacity:1}]);}
   let boundaryOpen=$state(false);
+  let normalizeWidthsOpen = $state(false);
   async function openBoundary() {
     if(!page||busy||aiRunning||directorLocked||reviewImageBusy||!canUpload) return;
     if(!(await saves.flushAll())) {notify('Resolve unsaved drafts first');return;}
@@ -425,6 +428,8 @@
     job.kind === 'page-proofread' && job.state === 'completed' && !!job.progress?.critique &&
     (job.payload?.imageId === page?.id || job.progress?.pageGeometry?.imageIds?.includes(page?.id))));
   let resliceSizing = $state<ResliceSizing>("strips");
+  /** Prepare › Upscale: 1 keeps the page size, 2 and 4 enlarge it. */
+  let upscaleScale = $state(4);
   let resliceMaxHeight = $state<number | undefined>(2048);
   const resliceSizeValid = $derived(resliceSizing !== "custom" || validSliceHeight(resliceMaxHeight));
   /** The long-strip break editor: the chapter as one strip, and the breaks being edited. */
@@ -1104,6 +1109,20 @@
       deletedNotice(1);
     } catch (e) {
       error = String(e);
+    }
+  }
+  /** Regions the Delete region tool is deleting, so a double click sends one request. */
+  const deletingRegions = new Set<string>();
+  async function clickDeleteRegion(id: string) {
+    if (tool !== 'delete-region' || !canEdit || deletingRegions.has(id)) return;
+    const line = studioState?.lines.find((l) => l.id === id);
+    if (!line) return;
+    deletingRegions.add(id);
+    try {
+      // Every delete is undoable, so the tool deletes without asking.
+      await deleteRegion(line, false);
+    } finally {
+      deletingRegions.delete(id);
     }
   }
   async function removePageRegions() {
@@ -4114,6 +4133,17 @@
       notify(characters.length ? 'Choose a character, then click regions to assign their speaker.' : 'Add a character in the series glossary, then assign their dialogue.');
       return;
     }
+    if (id === 'delete-region') {
+      if (step !== 'Review' || !canEdit || busy) return;
+      cancelPolygon();
+      drawing = null;
+      styleBrush = null;
+      reorderFromId = "";
+      pageTool = 'select';
+      tool = id;
+      regionVisibility = "shown";
+      return;
+    }
     if (id !== "reorder") reorderFromId = "";
     if (id === "mask-grow") growToolbarDismissed = false;
     if (id === "style-brush") {
@@ -4425,10 +4455,10 @@
     const key = ({ Translate: "translate", Review: "review", Clean: "clean", Typeset: "typeset" } as Record<string, PageStep | undefined>)[step];
     if (key && pageStepDone(imageId, key)) return "done";
     const codes: Record<string, string[]> = {
-      Review: ["review", "english"],
+      Review: ["review", "english", "director-unresolved"],
       Clean: ["cleaning", "prepared"],
       Typeset: ["font", "layout", "stale", "glyphs", "overflow", "geometry", "render-review"],
-      Translate: ["review", "english"],
+      Translate: ["review", "english", "director-unresolved"],
     };
     if ((studioState?.issues ?? []).some((issue) => issue.imageId === imageId && (codes[step] ?? []).includes(issue.code)))
       return "check";
@@ -4812,6 +4842,17 @@
     <button class="ed-btn" type="button" data-find="palette" aria-label="Find an action" onclick={() => (finderOpen = true)}><i class="bi bi-search" aria-hidden="true"></i><span class="txt">Find an action</span><kbd aria-hidden="true">Ctrl K</kbd></button>
   </StudioTopBar>
   <StudioToasts {error} {toasts} ondismisserror={() => (error = "")} ondismiss={dismissToast} />
+  {#if normalizeWidthsOpen && studioState}
+    <NormalizeWidthsDialog
+      images={studioState.images}
+      onclose={() => (normalizeWidthsOpen = false)}
+      onapply={async (body) => {
+        const result = await pageOperation(body);
+        if (result) notify(`Scaled ${result.changed?.length ?? 0} page${result.changed?.length === 1 ? "" : "s"} to ${body.width} px wide. Undo page edit restores them.`);
+        return result;
+      }}
+    />
+  {/if}
   {#if boundaryOpen && page && studioState}
     <BoundaryDialog {apiBase} {page} images={studioState.images} lines={studioState.lines} source={asset(pageDoc?.data.prepared)||`/api/images/${page.id}?v=${page.updatedAt}`} onclose={()=>boundaryOpen=false} onapply={pageOperation}/>
   {/if}
@@ -4896,6 +4937,16 @@
             {#if pageMode === "pages"}<button type="button" class="ed-btn" data-find="split-spreads" disabled={busy || !canUpload} onclick={() => pageOperation({ op: "split" })}>Split spreads</button>{/if}
             <button type="button" class="ed-btn" data-find="auto-crop" disabled={busy || !canUpload} onclick={() => pageOperation({ op: "auto-crop" })}>Auto-crop</button>
             <button type="button" class="ed-btn" data-find="auto-align" disabled={busy || !canUpload} onclick={() => pageOperation({ op: "auto-align" })}>Auto-align</button>
+            <span class="upscale" title="JPEG cleanup (FBCNN) and the anime upscaler (Real-ESRGAN), for low-quality sources: crisp lines and clean flat colour, so inpainting leaves fewer marks. Same size redraws the pages without changing their dimensions.">
+              <select aria-label="Upscale factor" data-find="upscale-scale" bind:value={upscaleScale} disabled={busy || aiRunning || !canUpload}>
+                <option value={4}>×4</option>
+                <option value={2}>×2</option>
+                <option value={1}>Same size</option>
+              </select>
+              <button type="button" class="ed-btn" data-find="upscale" disabled={busy || aiRunning || !canUpload}
+                onclick={async () => { if (await pageOperation({ op: "upscale", scale: upscaleScale })) { flashJobs(); notify("Upscaling pages. Progress is in Jobs; Undo page edit restores them."); } }}
+                ><i class="bi bi-stars" aria-hidden="true"></i> {upscaleScale === 1 ? "Clean up" : "Upscale"}</button>
+            </span>
             {#if pageMode === "strip"}
               <ResliceSizeControl bind:sizing={resliceSizing} bind:maxHeight={resliceMaxHeight} disabled={busy || aiRunning || !canUpload} />
               <button type="button" class="ed-btn" data-find="auto-reslice" title="Propose automatic breaks on the strip. Nothing changes until you click Reslice strip." disabled={busy || aiRunning || !canUpload || !resliceSizeValid} onclick={() => void splitStrips()}>Split strips</button>
@@ -4972,6 +5023,7 @@
           <div class="more-menu" role="menu">
             {#if step === "Prepare"}
               <button type="button" role="menuitem" data-find="scene-notes" disabled={busy || aiRunning || !canUpload} onclick={() => { moreOpen = false; void describe(undefined, true); }}>Scene notes</button>
+              <button type="button" role="menuitem" data-find="normalize-widths" disabled={busy || aiRunning || !canUpload || !studioState?.images.length} title="Scale pages that are wider or narrower than the rest to one width" onclick={() => { moreOpen = false; normalizeWidthsOpen = true; }}>Normalize page widths…</button>
               <button type="button" role="menuitem" data-find="prepare-undo" disabled={busy || !pageUndoCount} onclick={() => { moreOpen = false; pageOperation({ op: "undo" }); }}>{pageUndo?.label ?? 'Undo page edit'}</button>
             {:else if step === "Translate" || step === "Review"}
               {#if step !== "Review" || scope === "chapter"}
@@ -5124,6 +5176,7 @@
             oncharacter={id => (assignmentCharacterId = id)}
             onmanagecharacters={() => { inspectorOpen = true; inspectorTab = 'glossary'; }}
             onstopcharacter={() => choosePalette('select')}
+            onstopdelete={() => choosePalette('select')}
             bind:radius
             bind:feather
             bind:growAmount
@@ -5252,6 +5305,7 @@
               {selectedPolygon}
               scrollAction={canvasScroll}
               regionLayout={(id: string) => livePaint(id, regionLayoutWithSvg(id))}
+              regionDirectorNote={(line: LineRow) => directorUnresolvedNote(line, studioState?.regions[line.id]?.data)}
               regionTextMask={(id: string) => studioState?.regions[id]?.data.textMask}
               {overlayStyle}
               {adjustedBounds}
@@ -5273,6 +5327,7 @@
                 return speaker ? characterLabel(resolveCharacter(speaker, seriesTerms)) : '';
               }}
               onassigncharacter={id => void assignSpeaker(id, assignmentCharacterId || null)}
+              ondeleteregion={clickDeleteRegion}
               {reorderFromId}
               onreorderclick={clickReorder}
               onstylebrush={paintStyle}
@@ -5503,6 +5558,7 @@
             })}
             regionOverflow={(id) => !!studioState!.regions[id]?.data.layout?.overflow}
             regionDecision={(line) => studioState!.regions[line.id]?.data.sourceDecision}
+            regionDirectorNote={(line) => directorUnresolvedNote(line, studioState?.regions[line.id]?.data)}
             regionDecisionStale={(line) => { const decision = studioState!.regions[line.id]?.data.sourceDecision; return !!decision?.pageSourceStamp && decision.pageSourceStamp !== deciderPageStamp(studioState!.pages[line.imageId || '']?.data); }}
             glossary={seriesTerms}
             speakerFor={id => studioState?.regions[id]?.data.speaker}
@@ -5830,6 +5886,7 @@
       onsavetranslationmodel={saveTranslationModel}
       onsaveregionai={saveRegionAi}
       onprefs={(data) => act({ action: "preferences", expectedRevision: studioState!.chapter.revision, data })}
+      onseriesprefs={(data) => act({ action: "preferences", scope: "series", expectedRevision: studioState!.seriesDefaults.revision, data })}
       onrunai={runAI}
       onreview={() => reviewTranslations()}
       onremoveblanks={removeBlankRegions}
@@ -6228,6 +6285,11 @@
     align-self: stretch;
     background: var(--hud-line);
     margin: 2px 4px;
+  }
+  .upscale {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
   .group-label {
     font-size: 10.5px;

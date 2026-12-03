@@ -20,6 +20,7 @@ import {
 	addSeriesCredits,
 	cropPage,
 	nudgePage,
+	normalizePageWidths,
 	PageEditError,
 	reorderPages,
 	resizePage,
@@ -28,6 +29,7 @@ import {
 	splitSpread,
 	splitWideSpreads,
 	startDescribePages,
+	startUpscalePages,
 	undoPageOp
 } from '$lib/server/pageEdit';
 import { previewReslice, startReslice, startStripBreaks, parseResliceSize, ResliceError } from '$lib/server/reslice';
@@ -154,6 +156,13 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
 			const image = await resizePage(ctx, String(body.imageId || ''), Number(body.width), Number(body.height));
 			return json({ ok: true, image });
 		}
+		if (op === 'normalize-widths') {
+			requireUpload(user);
+			const imageIds = Array.isArray(body.imageIds)
+				? body.imageIds.filter((id): id is string => typeof id === 'string')
+				: undefined;
+			return json({ ok: true, ...(await normalizePageWidths(ctx, body.width, imageIds)) });
+		}
 		if (op === 'nudge') {
 			const fill = body.fill === 'white' || body.fill === 'black' ? body.fill : 'auto';
 			const image = await nudgePage(ctx, String(body.imageId || ''), Number(body.dx), Number(body.dy), fill);
@@ -165,6 +174,13 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
 				Array.isArray(body.imageIds) ? (body.imageIds as string[]) : undefined
 			);
 			return json({ ok: true, images });
+		}
+		if (op === 'upscale') {
+			requireUpload(user);
+			const imageIds = Array.isArray(body.imageIds)
+				? body.imageIds.filter((id): id is string => typeof id === 'string')
+				: undefined;
+			return json(startUpscalePages(ctx, body.scale, imageIds), { status: 202 });
 		}
 		if (op === 'auto-align') {
 			const images = await autoAlignPages(ctx);

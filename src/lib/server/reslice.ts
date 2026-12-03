@@ -65,13 +65,25 @@ export function parseResliceSize(body: Record<string, unknown>): ResliceSizeOpti
 }
 
 /**
- * Per-row colour summary: [solid, lowR, lowG, lowB, highR, highG, highB] for each row.
+ * Per-row summary: [solid, lowR, lowG, lowB, highR, highG, highB, repeats] for each row.
+ * `repeats` marks a gutter row that is one colour except for a fringe at its left or right
+ * edge (a scan or capture border), and matches the row above it pixel for pixel within
+ * compression noise, so the fringe is constant and nothing is cut through. Anything that is
+ * not one colour away from the edges, even a straight vertical line, still blocks a cut.
  * Summaries of separately decoded pages can be concatenated and scanned with
  * `bandsFromRowSummary`, which gives exactly the bands of the stitched strip.
  */
-export const ROW_SUMMARY_STRIDE = 7;
+export const ROW_SUMMARY_STRIDE = 8;
+/** Row-to-row difference allowed for a repeated row: low-quality JPEG noise, not ink. */
+export const REPEAT_ROW_RANGE = 6;
+/** How far in from each side an edge fringe may reach: 3% of the width, at least 8 px. */
+export function edgeFringe(width: number) {
+  return Math.min(Math.floor(width / 4), Math.max(8, Math.round(width * 0.03)));
+}
 export function rowSummary(data: Buffer, width: number, height: number, ch: number): Uint8Array {
   const out = new Uint8Array(height * ROW_SUMMARY_STRIDE);
+  const stride = width * ch;
+  const fringe = edgeFringe(width);
   for (let y = 0; y < height; y++) {
     const rowLow = [255, 255, 255], rowHigh = [0, 0, 0];
     let solid = true;
@@ -85,10 +97,26 @@ export function rowSummary(data: Buffer, width: number, height: number, ch: numb
         if (rowHigh[c] - rowLow[c] > SOLID_COLOR_RANGE) solid = false;
       }
     }
+    let repeats = y > 0 && !solid;
+    if (repeats) {
+      const innerLow = [255, 255, 255], innerHigh = [0, 0, 0];
+      for (let x = fringe; x < width - fringe && repeats; x++) {
+        const i = (y * width + x) * ch;
+        for (let c = 0; c < 3; c++) {
+          const value = data[i + (ch < 3 ? 0 : c)];
+          innerLow[c] = Math.min(innerLow[c], value);
+          innerHigh[c] = Math.max(innerHigh[c], value);
+          if (innerHigh[c] - innerLow[c] > SOLID_COLOR_RANGE) repeats = false;
+        }
+      }
+    }
+    for (let i = y * stride, end = i + stride; repeats && i < end; i++)
+      if (Math.abs(data[i] - data[i - stride]) > REPEAT_ROW_RANGE) repeats = false;
     const at = y * ROW_SUMMARY_STRIDE;
     out[at] = solid ? 1 : 0;
     out.set(rowLow, at + 1);
     out.set(rowHigh, at + 4);
+    out[at + 7] = repeats ? 1 : 0;
   }
   return out;
 }
@@ -103,10 +131,16 @@ export function padRowSummary(summary: Uint8Array): Uint8Array {
   return out;
 }
 
+/**
+ * Runs of rows safe to cut through: one solid colour throughout, or gutter rows with a
+ * constant edge fringe. The run continues while rows stay solid in the same colour or repeat
+ * the row above.
+ */
 export function bandsFromRowSummary(summary: Uint8Array): WhiteBand[] {
   const height = summary.length / ROW_SUMMARY_STRIDE;
   const bands: WhiteBand[] = [];
   let run = -1;
+  let solidRun = false;
   let low = [255, 255, 255], high = [0, 0, 0];
   const finish = (bottom: number) => {
     if (run >= 0 && bottom - run >= MIN_WHITE_RUN)
@@ -115,23 +149,30 @@ export function bandsFromRowSummary(summary: Uint8Array): WhiteBand[] {
   };
   for (let y = 0; y < height; y++) {
     const at = y * ROW_SUMMARY_STRIDE;
-    if (!summary[at]) { finish(y); continue; }
+    const solid = summary[at] === 1, repeats = summary[at + 7] === 1;
     const rowLow = [summary[at + 1], summary[at + 2], summary[at + 3]];
     const rowHigh = [summary[at + 4], summary[at + 5], summary[at + 6]];
-    if (run >= 0 && rowLow.some((value, c) =>
-      Math.max(high[c], rowHigh[c]) - Math.min(low[c], value) > SOLID_COLOR_RANGE)) {
+    if (run >= 0) {
+      const sameColor = solid && solidRun && !rowLow.some((value, c) =>
+        Math.max(high[c], rowHigh[c]) - Math.min(low[c], value) > SOLID_COLOR_RANGE);
+      if (sameColor) {
+        for (let c = 0; c < 3; c++) {
+          low[c] = Math.min(low[c], rowLow[c]);
+          high[c] = Math.max(high[c], rowHigh[c]);
+        }
+        continue;
+      }
+      if (repeats) {
+        solidRun = false;
+        continue;
+      }
       finish(y);
     }
-    if (run < 0) {
-      run = y;
-      low = rowLow;
-      high = rowHigh;
-    } else {
-      for (let c = 0; c < 3; c++) {
-        low[c] = Math.min(low[c], rowLow[c]);
-        high[c] = Math.max(high[c], rowHigh[c]);
-      }
-    }
+    if (!solid && !repeats) continue;
+    run = y;
+    solidRun = solid;
+    low = rowLow;
+    high = rowHigh;
   }
   finish(height);
   return bands;

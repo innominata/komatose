@@ -1,4 +1,5 @@
 import type { RequestPreset } from '../managedModels';
+import type { ModelGeneration } from '../modelRegistry';
 import { acquireModelUse } from './modelUsage';
 import { ensureManagedModel, managedNeedsStart } from './managedModels';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -14,6 +15,8 @@ export type AssistantHttpConfig = {
 	rowId?: string;
 	apiKeyEnv?: string;
 	requestPreset?: RequestPreset;
+	/** Reasoning level and output budget set on the model card. */
+	generation?: ModelGeneration;
 	requireApiKey?: boolean;
 	managed?: boolean;
 };
@@ -70,6 +73,23 @@ export function responseFormatRejected(status: number, body: string): boolean {
 	return /response_format/i.test(body) || /unavailable now/i.test(body);
 }
 
+/**
+ * Some hosts fix the sampling temperature (Subquadratic answers "'temperature'
+ * must be 1"; OpenAI reasoning models accept only the default). Returns what
+ * to retry with: the value the host named, or null to leave temperature out.
+ * Undefined when the error is not about temperature.
+ */
+export function temperatureRejected(status: number, body: string): { value: number | null } | undefined {
+	if (status !== 400 || !/temperature/i.test(body)) return undefined;
+	if (!/unsupported|must be|not supported|only the default|invalid/i.test(body)) return undefined;
+	const named =
+		/temperature'?"?\s+must be\s+(-?\d+(?:\.\d+)?)/i.exec(body) ?? /only the default \((-?\d+(?:\.\d+)?)\)/i.exec(body);
+	return { value: named ? Number(named[1]) : null };
+}
+
+/** Temperatures a host insisted on, by base URL and model, so later calls send it first time. */
+const fixedTemperatures = new Map<string, number | null>();
+
 export function isDeepSeekHost(baseUrl: string): boolean {
 	try {
 		return /deepseek/i.test(new URL(baseUrl).hostname);
@@ -111,6 +131,64 @@ export function openaiThinking(
 	// with the visible reading, so a balloon review comes back as a few leftover words.
 	if (imageRequest || jsonMode || !thinking) return { type: 'disabled' };
 	return { type: 'enabled' };
+}
+
+export function isFireworksHost(baseUrl: string): boolean {
+	try {
+		return /(^|\.)fireworks\.ai$/i.test(new URL(baseUrl).hostname);
+	} catch {
+		return /fireworks\.ai/i.test(baseUrl);
+	}
+}
+
+/**
+ * DeepSeek served by Fireworks (V3.2, V4, V4.1) thinks by default, and the
+ * hidden reasoning shares max_tokens: a Proofread Raw spent all 12000 tokens
+ * thinking and returned no answer. Fireworks turns it off with
+ * `reasoning_effort: "none"`, not DeepSeek's own `thinking` field.
+ */
+export function fireworksReasoningEffort(
+	baseUrl: string,
+	model: string,
+	jsonMode: boolean,
+	thinking: boolean,
+	imageRequest = false,
+): 'none' | undefined {
+	if (!isFireworksHost(baseUrl) || !/deepseek/i.test(model)) return undefined;
+	return imageRequest || jsonMode || !thinking ? 'none' : undefined;
+}
+
+/**
+ * The fields that set how much a model thinks. With no level on the model card
+ * the app decides: thinking off for images and JSON on hosts that would
+ * otherwise spend the output budget on it. A level on the card is sent as-is,
+ * in the field each kind of host reads.
+ */
+export function reasoningFields(
+	cfg: Pick<AssistantHttpConfig, 'baseUrl' | 'model' | 'profile' | 'requestPreset' | 'generation'>,
+	opts: { jsonMode: boolean; thinking: boolean; imageRequest: boolean },
+): Record<string, unknown> {
+	const level = cfg.generation?.reasoning;
+	if (!level) {
+		const out: Record<string, unknown> = {};
+		if (cfg.profile === 'llamacpp' && cfg.requestPreset === 'qwen-thinking')
+			out.chat_template_kwargs = { enable_thinking: opts.thinking, reasoning_effort: opts.thinking ? 'medium' : 'none' };
+		const think = openaiThinking(cfg.baseUrl, opts.jsonMode, opts.thinking, opts.imageRequest);
+		if (think) out.thinking = think;
+		const effort = fireworksReasoningEffort(cfg.baseUrl, cfg.model, opts.jsonMode, opts.thinking, opts.imageRequest);
+		if (effort) out.reasoning_effort = effort;
+		return out;
+	}
+	if (isDeepSeekHost(cfg.baseUrl) || isTencentTokenHubHost(cfg.baseUrl))
+		return { thinking: { type: level === 'none' ? 'disabled' : 'enabled' } };
+	if (cfg.profile === 'llamacpp')
+		return { chat_template_kwargs: { enable_thinking: level !== 'none', reasoning_effort: level } };
+	return { reasoning_effort: level };
+}
+
+/** The task's own output budget, raised to the model card's minimum. */
+export function requestedMaxTokens(cfg: Pick<AssistantHttpConfig, 'generation'>, requested?: number): number {
+	return Math.max(requested ?? 8192, cfg.generation?.minOutputTokens ?? 0);
 }
 
 type ChatContent =
@@ -219,10 +297,13 @@ export async function openaiChatCompletions(
 	const url = `${cfg.baseUrl.replace(/\/$/, '')}/chat/completions`;
 	const thinking = opts.thinking !== false;
 	const imageRequest = messagesHaveImages(messages);
+	const maxTokens = openaiMaxTokens(cfg.baseUrl, requestedMaxTokens(cfg, opts.maxTokens));
 	let outgoing =
 		isDeepSeekHost(cfg.baseUrl) && imageRequest ? deepSeekVisionMessages(messages) : messages;
 	let format = compatResponseFormat(opts.schema, cfg.profile);
 	let droppedFormat = false;
+	const temperatureKey = `${cfg.baseUrl.replace(/\/$/, '')}|${cfg.model}`;
+	let retriedTemperature = false;
 	// The schema did not survive as a response format: state it in the prompt.
 	if (opts.schema && format !== opts.schema) outgoing = withSchemaInstructions(outgoing, opts.schema);
 
@@ -240,21 +321,19 @@ export async function openaiChatCompletions(
 				model: cfg.model,
 				messages: outgoing,
 				temperature: opts.temperature ?? 0.3,
-				max_tokens: openaiMaxTokens(cfg.baseUrl, opts.maxTokens),
+				max_tokens: maxTokens,
 			};
-			if (cfg.profile === 'llamacpp') {
-				body.cache_prompt = true;
-				if (cfg.requestPreset === 'qwen-thinking') body.chat_template_kwargs = {
-					enable_thinking: thinking,
-					reasoning_effort: thinking ? 'medium' : 'none',
-				};
+			if (fixedTemperatures.has(temperatureKey)) {
+				const fixed = fixedTemperatures.get(temperatureKey);
+				if (fixed == null) delete body.temperature;
+				else body.temperature = fixed;
 			}
+			if (cfg.profile === 'llamacpp') body.cache_prompt = true;
 			const jsonMode =
 				!!format &&
 				typeof format === 'object' &&
 				(format as { type?: string }).type === 'json_object';
-			const think = openaiThinking(cfg.baseUrl, jsonMode || !!opts.schema, thinking, imageRequest);
-			if (think) body.thinking = think;
+			Object.assign(body, reasoningFields(cfg, { jsonMode: jsonMode || !!opts.schema, thinking, imageRequest }));
 			if (format) body.response_format = format;
 			const res = await fetch(url, {
 				method: 'POST',
@@ -280,6 +359,12 @@ export async function openaiChatCompletions(
 					outgoing = withSchemaInstructions(outgoing, opts.schema);
 				continue;
 			}
+			const temperature = !res.ok && !retriedTemperature ? temperatureRejected(res.status, text) : undefined;
+			if (temperature) {
+				fixedTemperatures.set(temperatureKey, temperature.value);
+				retriedTemperature = true;
+				continue;
+			}
 			if (!res.ok) throw new Error(`HTTP ${res.status}: ${text.slice(0, 400)}`);
 			const json = JSON.parse(text) as {
 				choices?: Array<{
@@ -289,7 +374,7 @@ export async function openaiChatCompletions(
 			};
 			const choice = json.choices?.[0];
 			if (choice?.finish_reason === 'length') {
-				const cap = openaiMaxTokens(cfg.baseUrl, opts.maxTokens);
+				const cap = maxTokens;
 				const reasoning = choice.message?.reasoning_content || '';
 				const partial = assistantText(choice.message);
 				const message = isDeepSeekHost(cfg.baseUrl)

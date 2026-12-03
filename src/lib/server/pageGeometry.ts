@@ -91,7 +91,11 @@ export async function transformRaster(bytes: Buffer, t: PixelTransform, backgrou
   return canvas.composite([...layers, { input, left: x, top: y }]).png().toBuffer();
 }
 
-export function transformRegion(line: LineRow, region: RegionData, page: ImageRow, t: PixelTransform) {
+/**
+ * `dpiScale` multiplies the lettering's DPI with the pixels, as when a page is upscaled:
+ * the same point size then covers the same share of the page.
+ */
+export function transformRegion(line: LineRow, region: RegionData, page: ImageRow, t: PixelTransform, dpiScale = 1) {
   const point = (p: { x: number; y: number }) => ({
     x: (p.x * page.width * t.sx + t.dx) / t.width,
     y: (p.y * page.height * t.sy + t.dy) / t.height,
@@ -113,28 +117,36 @@ export function transformRegion(line: LineRow, region: RegionData, page: ImageRo
       .replace(/(<svg\b[^>]*\bwidth=")[^"]*"/, `$1${t.width}"`)
       .replace(/(<svg\b[^>]*\bheight=")[^"]*"/, `$1${t.height}"`)
       .replace(/viewBox="[^"]*"/, `viewBox="0 0 ${t.width} ${t.height}"`);
-    next.layout = { ...old, svg, width: t.width, height: t.height,
+    next.layout = { ...old, svg, width: t.width, height: t.height, dpi: old.dpi * dpiScale,
       rows: old.rows.map(r => ({ ...r, x: r.x * t.sx + t.dx, baseline: r.baseline * t.sy + t.dy, width: r.width * t.sx })) };
     next.layout.key = layoutKey(
       { ...line, ...bounds },
       next,
       { ...page, width: t.width, height: t.height },
       old.style,
-      old.dpi,
+      next.layout.dpi,
     );
   }
   return { bounds, region: next };
 }
 
-export async function applyPageGeometry(episodeId: string, oldPage: ImageRow, newPage: ImageRow, snapshot: GeometrySnapshot, t: PixelTransform, background: RasterBackground) {
-  const frameId=randomUUID(),cache=new Map<string,Promise<string>>();
+/**
+ * `opts.assets` maps artwork to a replacement already drawn in the new frame (an upscaled
+ * page, say); everything else is resampled. `opts.dpiScale` scales page and lettering DPI.
+ */
+export type GeometryOptions = { assets?: Map<string, string>; dpiScale?: number };
+
+export async function applyPageGeometry(episodeId: string, oldPage: ImageRow, newPage: ImageRow, snapshot: GeometrySnapshot, t: PixelTransform, background: RasterBackground, opts: GeometryOptions = {}) {
+  const frameId=randomUUID(),cache=new Map<string,Promise<string>>(),dpiScale=opts.dpiScale??1;
   const raster=(asset:string,mask=false)=>{
+    if(!mask&&opts.assets?.has(asset)) return Promise.resolve(opts.assets.get(asset)!);
     const key=asset+(mask?':mask':':art');
     if(!cache.has(key)) cache.set(key,(async()=>storeAsset(await transformRaster(await readAsset(asset),t,mask?'#000000':background)))());
     return cache.get(key)!;
   };
   const pageState=async(saved:PageData):Promise<PageData>=>{
     const page:PageData={...saved,placedAssets:await transformPageAssets(saved.placedAssets,t),geometryFrameId:frameId,completed:undefined,maskDiagnostics:undefined};
+    if(dpiScale!==1) page.dpi=(saved.dpi??oldPage.dpi??72)*dpiScale;
     for(const key of ['prepared','original','cleaned','cleanBase','previousArtwork','mask'] as const) if(saved[key]) page[key]=await raster(saved[key]!,key==='mask');
     if(page.prepared) {page.preparedAt=newPage.updatedAt;page.thumbnail=await storePageThumbnail(await compositePageAssets(await readAsset(page.cleaned??page.cleanBase??page.prepared),page));page.thumbnailAt=newPage.updatedAt;}
     if(saved.strokes) page.strokes=saved.strokes.map(s=>({...s,radius:s.radius*Math.sqrt(t.sx*t.sy),points:s.points.map(p=>({x:(p.x*oldPage.width*t.sx+t.dx)/t.width,y:(p.y*oldPage.height*t.sy+t.dy)/t.height}))}));
@@ -152,7 +164,7 @@ export async function applyPageGeometry(episodeId: string, oldPage: ImageRow, ne
   };
   const regionState=async(line:LineRow,saved:RegionData,history=false)=>{
     const original={...line,...(history?saved.historyBounds:{})};
-    const transformed=transformRegion(original,saved,oldPage,t);
+    const transformed=transformRegion(original,saved,oldPage,t,dpiScale);
     transformed.region.geometryFrameId=frameId;
     if(original.x!=null&&original.y!=null) transformed.region.historyBounds=transformed.bounds;
     if(saved.textMask) transformed.region.textMask=await storeAsset(await transformRaster(await readAsset(saved.textMask),t,'#ffffff'));

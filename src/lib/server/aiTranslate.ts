@@ -1046,6 +1046,7 @@ async function runTranscribeJob(
             {
               geometry: true,
               setup: job.detection?.setup,
+              fusion: preferences(job.episodeId, opts.series.id).rtdetrNeedsSecondOpinion ? { rtdetrAlone: false } : undefined,
               conf: job.detection?.conf,
               lang: job.lang,
               abort: job.abort.signal,
@@ -1055,6 +1056,7 @@ async function runTranscribeJob(
                   seriesId: opts.series.id, episodeId: job.episodeId, imageId: img.id,
                   setup: detectorSetupId(run.setup), conf: run.conf, width: run.width, height: run.height,
                   outputs: run.outputs as Record<string, DetectorOutput[]>,
+                  fusion: run.fusion,
                 };
               },
               onTextMask: (mask, info) => {

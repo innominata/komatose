@@ -54,6 +54,7 @@
     onsavetranslationmodel,
     onsaveregionai,
     onprefs,
+    onseriesprefs = () => {},
     onrunai,
     onreview,
     onremoveblanks,
@@ -103,6 +104,8 @@
     onsavetranslationmodel: (next: TaskEngine) => void;
     onsaveregionai: (regionAi: RegionAiSettingsData) => Promise<boolean>;
     onprefs: (data: Record<string, unknown>) => void;
+    /** Saves series-wide preferences (detection choices that apply to every chapter). */
+    onseriesprefs?: (data: Record<string, unknown>) => void;
     onrunai: (kind: string) => void;
     onreview: () => void;
     onremoveblanks: () => void;
@@ -128,7 +131,8 @@
   const defaultSetup = $derived(parseDetectorSetup(detectorDefaults?.setup));
   /** A chapter saved before setups shows the setup its old detector still runs. */
   const chosenSetup = $derived(
-    preferences.detectorSetup ?? (detection?.source === "chapter" ? detectorSetupId(detection.setup) : ""),
+    preferences.detectorSetup ??
+      (detection?.source === "chapter" || detection?.source === "series" ? detectorSetupId(detection.setup) : ""),
   );
   function setupMissing(setup: DetectorSetupConfig): string {
     const available = detectorDefaults?.available;
@@ -183,10 +187,11 @@
   <div data-find="set-detection">
   <div class="control-row">
     <label
-      >Text detector<select
+      >Text detector (whole series)<select
         value={chosenSetup}
         disabled={!canEdit}
-        onchange={(e) => onprefs({ detectorSetup: e.currentTarget.value })}
+        title="Applies to every chapter of this series."
+        onchange={(e) => onseriesprefs({ detectorSetup: e.currentTarget.value })}
         ><option value="">Default · {defaultSetup ? detectorSetupLabel(defaultSetup) : "set in Admin"}</option>
         {#each allDetectorSetups() as setup (detectorSetupId(setup))}
           {@const missing = setupMissing(setup)}
@@ -195,7 +200,7 @@
         {/each}</select
       ></label
     ><label
-      >Detection confidence<input
+      >Detection confidence (whole series)<input
         type="number"
         min="0.05"
         max="0.9"
@@ -203,10 +208,21 @@
         placeholder={String(detectorDefaults?.conf ?? 0.2)}
         value={preferences.detectConf ?? ""}
         disabled={!canEdit}
-        onchange={(e) => onprefs({ detectConf: e.currentTarget.value === "" ? null : Number(e.currentTarget.value) })}
+        title="Applies to every chapter of this series."
+        onchange={(e) => onseriesprefs({ detectConf: e.currentTarget.value === "" ? null : Number(e.currentTarget.value) })}
       /></label
     >
   </div>
+  <label
+    title="RT-DETR can mistake round white shapes, such as faces and eyes, for speech bubbles. With this on, its boxes are kept only when another detector (Comic Text Detector, the SAM-TS-L mask or COO) agrees. Applies to every chapter of this series."
+    ><input
+      type="checkbox"
+      data-find="rtdetr-second-opinion"
+      checked={preferences.rtdetrNeedsSecondOpinion === true}
+      disabled={!canEdit}
+      onchange={(e) => onseriesprefs({ rtdetrNeedsSecondOpinion: e.currentTarget.checked })}
+    /> RT-DETR boxes need a second detector (whole series)</label
+  >
   {#if detection?.skipped.length}
     <p class="muted small">Transcribe will run {detectorSetupLabel(detection.setup)}: {detection.skipped.join("; ")}.</p>
   {/if}
@@ -276,8 +292,9 @@
     a box detector, optionally with COO for sound effects and SAM-TS-L for
     lettering the boxes missed. Leave it on Default to follow Admin → Models →
     Jobs &amp; defaults. Raise confidence if flames, empty space, or other art
-    are boxed as text — manhwa often wants 0.35–0.45. An empty confidence uses
-    the default. Overlapping boxes that repeat the same
+    are boxed as text — manhwa often wants 0.35–0.45. The detector and
+    confidence are saved for the whole series; an empty confidence uses the
+    default. Overlapping boxes that repeat the same
     lettering collapse to one region. English lettering is skipped unless
     Transcribe English text is on. Chapter transcribe skips pages that already
     have regions; delete junk boxes and use Transcribe page to re-detect.

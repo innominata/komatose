@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { ROOT } from "./paths";
+import { envVar } from "./envFile";
 import { automaticRegionPolygon } from "../regionGeometry";
 import type { DetectionProvenance, Point } from "../workflow";
 import { cleaningDeviceLabel, localOperation } from "./localWorker";
@@ -21,7 +22,7 @@ import {
   type SpeechBubble,
 } from "./bubbles";
 import { detectRegionsPy, parsePoly, type WorkerRegion } from "./ocr";
-import { fuseDetections, type DetectorSource } from "./detectFusion";
+import { fuseDetections, type DetectorSource, type FusionOptions } from "./detectFusion";
 import { clampDetectConf, type DetectorSetupConfig } from "../detectorSetup";
 import { isSamTsL, SAM_TS_L_NAME } from "../samTsL";
 
@@ -105,8 +106,9 @@ export function parseDetectConf(value: unknown): number | undefined {
   return clampDetectConf(value);
 }
 
+/** A number from the environment or .env; .env edits apply without a restart. */
 function envNumber(name: string): number | undefined {
-  const raw = process.env[name];
+  const raw = envVar(name);
   if (!raw) return undefined;
   const n = Number(raw);
   return Number.isFinite(n) ? n : undefined;
@@ -195,7 +197,9 @@ export async function detectRegions(
     onStep?: (update: DetectStep) => void;
     onTextMask?: (mask: Buffer, meta: TextMask) => void;
     /** Each detector's raw output before fusion, for the series detection log. */
-    onOutputs?: (run: { setup: DetectorSetupConfig; conf?: number; width: number; height: number; outputs: Partial<Record<DetectorSource, WorkerRegion[]>> }) => void;
+    onOutputs?: (run: { setup: DetectorSetupConfig; conf?: number; width: number; height: number; outputs: Partial<Record<DetectorSource, WorkerRegion[]>>; fusion: FusionOptions }) => void;
+    /** Series fusion choices (see FusionOptions). */
+    fusion?: FusionOptions;
   } = {},
 ): Promise<DetectedRegion[]> {
   const base = opts.detector ?? parseDetector(undefined);
@@ -221,7 +225,7 @@ export async function detectRegions(
       detected = (await detectHeuristic(page.bytes)).filter(
         (region) => region.place.width >= minRegionPx(width, height) && region.place.height >= minRegionPx(width, height),
       );
-      opts.onOutputs?.({ setup, width, height, outputs: {} });
+      opts.onOutputs?.({ setup, width, height, outputs: {}, fusion: {} });
     } else {
       const conf = opts.conf ?? envNumber("SCAN_DETECT_CONF");
       const run = (backend: Detector, step: string, overrides: { conf?: number; supplement?: boolean } = {}) =>
@@ -294,8 +298,8 @@ export async function detectRegions(
           backend: String(found.backend || ""),
         });
       }
-      detected = composeDetections(outputs, size.width || width, size.height || height);
-      opts.onOutputs?.({ setup, conf, width: size.width || width, height: size.height || height, outputs });
+      detected = composeDetections(outputs, size.width || width, size.height || height, opts.fusion);
+      opts.onOutputs?.({ setup, conf, width: size.width || width, height: size.height || height, outputs, fusion: opts.fusion ?? {} });
     }
     if (opts.geometry && detected.length) {
       opts.onStep?.({ step: "Fitting bubble geometry", model: "OpenCV", engine: "opencv" });
@@ -460,13 +464,14 @@ export function composeDetections(
   outputs: Partial<Record<DetectorSource, WorkerRegion[]>>,
   W: number,
   H: number,
+  options: FusionOptions = {},
 ): DetectedRegion[] {
   const tagged: WorkerRegion[] = [];
   for (const [part, regions] of Object.entries(outputs) as [DetectorSource, WorkerRegion[]][]) {
     for (const region of regions) tagged.push({ ...region, backend: region.backend && part === "coo" ? region.backend : part });
   }
   const minPx = minRegionPx(W, H);
-  const fused = fuseDetections(tagged, { ran: Object.keys(outputs) as DetectorSource[], minAdoptPx: minPx * ADOPTED_MIN_SCALE });
+  const fused = fuseDetections(tagged, { ran: Object.keys(outputs) as DetectorSource[], minAdoptPx: minPx * ADOPTED_MIN_SCALE, ...options });
   return regionsFromDetection(fused, W, H, { bubbleFallback: false, fused: true, minPx }).filter(
     (region) => bigEnough(region.place.width, region.place.height, region.score, minPx),
   );

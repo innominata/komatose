@@ -22,6 +22,9 @@ export function prepareActionConfirmation(body: Record<string, unknown>, images:
     case 'revert': return `Revert ${target} to its original raw image? This replaces the current page pixels.`;
     case 'split': return `Split ${target} into separate pages? This changes page boundaries, order, and region positions.`;
     case 'auto-crop': return `Auto-crop ${target}? Detected margins will be removed and saved region geometry and lettering will be adjusted.`;
+    case 'upscale': return Number(body.scale) === 1
+      ? `Clean up ${target} with the JPEG cleanup and anime upscaler, kept at their current size? The page artwork, including any cleaning already done, is replaced by the redrawn version. Regions and lettering do not move. Undo page edit restores the pages.`
+      : `Upscale ${target} ×${body.scale} with the JPEG cleanup and anime upscaler? Pages become ${body.scale} times wider and taller; regions, masks, cleaning and lettering are carried across and lettering keeps its size on the page. This runs as a job of a few seconds a page. Undo page edit restores the pages.`;
     case 'auto-align': return `Auto-align ${target}? This changes page dimensions, padding, and saved region geometry and lettering.`;
     case 'combine': return `Combine ${target} into one spread? Their pixels, regions, and lettering will be moved onto one page.`;
     case 'join-strip': return `Join ${target} into one vertical strip? Their pixels, regions, and lettering will be moved onto one image.`;
