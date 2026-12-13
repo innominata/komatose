@@ -243,10 +243,10 @@ export async function createImportedRegions(
       ids.push(id);
       sqlite
         .prepare(
-          `INSERT INTO lines(id,episode_id,image_id,body,line_type,status,placed,x,y,w,h,sort_order,updated_at,updated_by,created_by,source,source_state)
-           VALUES(?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,'','unreadable')`,
+          `INSERT INTO lines(id,episode_id,image_id,body,body_by,line_type,status,placed,x,y,w,h,sort_order,updated_at,updated_by,created_by,source,source_state)
+           VALUES(?,?,?,?,CASE WHEN ?<>'' THEN 'PSD import' ELSE '' END,?,?,1,?,?,?,?,?,?,?,?,'','unreadable')`,
         )
-        .run(id, episode.id, image.id, r.body, IMPORTED_KIND.id, "none", r.bounds.x, r.bounds.y, r.bounds.w, r.bounds.h, order++, Date.now(), userId, userId);
+        .run(id, episode.id, image.id, r.body, r.body, IMPORTED_KIND.id, "none", r.bounds.x, r.bounds.y, r.bounds.w, r.bounds.h, order++, Date.now(), userId, userId);
       const data: RegionData = {
         polygon: r.polygon,
         geometryApproved: true,

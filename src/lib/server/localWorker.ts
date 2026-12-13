@@ -203,7 +203,11 @@ function oneShot(
     child.stderr.on("data", (b) => {
       err = (err + b).slice(-4000);
     });
-    child.on("error", reject);
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+      reject(error);
+    });
     child.on("close", () => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", cancel);

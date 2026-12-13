@@ -1,14 +1,16 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import type { TaskEngine } from '$lib/aiTasks';
-  import { enginesForRegionAiField } from '$lib/regionAi';
-  import type { TranslateEngineInfo } from '$lib/types';
+  import { enginesForRegionAiField, forSourceLanguage } from '$lib/regionAi';
+  import type { OcrLang, TranslateEngineInfo } from '$lib/types';
   import { loadTranslationCatalog, type TranslationCatalog } from '$lib/translationCatalog';
   import { formatDuration } from '$lib/modelEstimate';
 
-  let { value, engines, disabled = false, modelLabel: _modelLabel = 'Model override', lockEngineList = false, onenginesrefresh, onchange }: {
+  let { value, engines, lang = null, disabled = false, modelLabel: _modelLabel = 'Model override', lockEngineList = false, onenginesrefresh, onchange }: {
     value: TaskEngine | null;
     engines: TranslateEngineInfo[];
+    /** The series' source language: specialists for other languages are listed unavailable. */
+    lang?: OcrLang | null;
     disabled?: boolean;
     modelLabel?: string;
     lockEngineList?: boolean;
@@ -18,11 +20,11 @@
   let catalog = $state<TranslationCatalog | null>(null);
   let loading = $state(false);
   let error = $state('');
-  const engineOptions = $derived(enginesForRegionAiField(
+  const engineOptions = $derived(forSourceLanguage(enginesForRegionAiField(
     'translate',
     lockEngineList ? engines : (catalog?.engines ?? engines),
     value?.engine,
-  ));
+  ), lang));
   const selectedEngine = $derived(engineOptions.find(engine => engine.id === value?.engine));
   const groups = $derived.by(() => {
     const order = ['Local models', 'Remote models', 'CLI agents', 'Browser'] as const;

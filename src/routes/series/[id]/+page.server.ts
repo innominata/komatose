@@ -11,7 +11,7 @@ import { duplicateEpisode, moveEpisode, setEpisodeTitle, setSeriesTitle, deleteE
 import { parseGlossary, serializeGlossary } from '$lib/glossary';
 import { listFonts, uploadFont } from '$lib/server/typesetting';
 import { getDoc } from '$lib/server/workflowStore';
-import { saveSeriesReadingPreferences, saveSeriesTypeSettings } from '$lib/server/workflowService';
+import { saveSeriesReadingPreferences, saveSeriesTypeSettings, saveSeriesUploadProcessing } from '$lib/server/workflowService';
 import { allTypeStyles, type Preferences } from '$lib/workflow';
 import { activeRegionKinds } from '$lib/regionCatalog';
 import { messageOf, statusOf } from '$lib/server/http';
@@ -34,7 +34,8 @@ export const load: PageServerLoad = async ({ locals, params }) => {
 	const typeDoc = getDoc<Partial<Preferences>>(`series:${s.id}`, {});
 	return {
 		series: s,
-		episodes: eps.map(toEpisode).sort((a, b) => a.sortOrder - b.sortOrder),
+		// Newest chapter first.
+		episodes: eps.map(toEpisode).sort((a, b) => b.sortOrder - a.sortOrder),
 		members,
 		notesHtml,
 		fonts: listFonts(s.id),
@@ -43,6 +44,8 @@ export const load: PageServerLoad = async ({ locals, params }) => {
 		typeStyle: allTypeStyles(typeDoc.data)['""'],
 		regionKinds: activeRegionKinds(typeDoc.data.regionKinds),
 		pageMode: typeDoc.data.pageMode === 'strip' ? 'strip' : 'pages',
+		uploadSlice: typeDoc.data.uploadSlice ?? null,
+		uploadUpscale: typeDoc.data.uploadUpscale ?? null,
 		canUpload: canUpload(user),
 		canRename: canUpload(user) && (user.role === 'admin' || !isTestSeries(s)),
 		canEdit: canEditTranslations(user),
@@ -69,6 +72,19 @@ export const actions: Actions = {
 			saveSeriesReadingPreferences(params.id, Number(form.get('expectedRevision')), { pageMode: form.get('pageMode') });
 			await logActivity({ seriesId: params.id, userId: user.id, action: 'updated_series_page_mode',
 				payload: { pageMode: form.get('pageMode') } });
+			return { ok: true };
+		} catch (e) {
+			return fail(statusOf(e), { error: messageOf(e) });
+		}
+	},
+	uploadProcessing: async ({ request, locals, params }) => {
+		const user = locals.user!;
+		if (!canUpload(user) || !(await hasSeriesAccess(user, params.id))) return fail(403, { error: 'Forbidden' });
+		const form = await request.formData();
+		try {
+			const input = { sizing: form.get('sizing'), maxHeight: form.get('maxHeight'), upscale: form.get('upscale') };
+			saveSeriesUploadProcessing(params.id, Number(form.get('expectedRevision')), input);
+			await logActivity({ seriesId: params.id, userId: user.id, action: 'updated_series_upload_processing', payload: input });
 			return { ok: true };
 		} catch (e) {
 			return fail(statusOf(e), { error: messageOf(e) });

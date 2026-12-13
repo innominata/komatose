@@ -7,7 +7,7 @@ import { normalizeTranslation } from "../translationText";
 import { assertTranslationLanguage, translationModel } from '../translationModels';
 import { regionAiSettings, resolveTaskModel } from "../regionAi";
 import { regionRectangle, sameDetectedTextBox } from "../regionGeometry";
-import { assertOcrConsensusInstalled, defaultTranscriptionRead, readOcrConsensus, saveOcrConsensus, transcriptionModelIds } from "./ocrConsensus";
+import { assertOcrConsensusInstalled, defaultTranscriptionReading, readOcrConsensus, saveOcrConsensus, transcriptionModelIds } from "./ocrConsensus";
 import {
   collectFillMissingWork,
   needsFillEnglish,
@@ -253,6 +253,11 @@ function chapterTranslator(
 function transcriptionDeciderFor(seriesId: string, episodeId: string) {
   const settings = regionAiSettings(preferences(episodeId, seriesId).regionAi);
   return { selection: settings.transcriptionDecider, minProbability: settings.deciderMinProbability, minMargin: settings.deciderMinMargin };
+}
+
+/** The series' own font reader, whose spelling wins when agreeing readers differ in spacing or punctuation. */
+function preferredTranscriptionFor(seriesId: string, episodeId: string) {
+  return regionAiSettings(preferences(episodeId, seriesId).regionAi).preferredTranscription;
 }
 
 function transcriptionIdsFor(seriesId: string, episodeId: string) {
@@ -524,8 +529,8 @@ export function startRegionOcr(opts: {
       progress.engine = ocrIds[0] || "ocr";
       updateJob(jobId, "running", progress);
       appendJobLog(jobId, { step: "Reading text", engine: progress.engine, model: ocrNames, request: progress.message });
-      const consensus = await readOcrConsensus(jpeg, abort.signal, defaultTranscriptionRead, ocr.translate, lang, ocrIds, {
-        decider: transcriptionDeciderFor(opts.series.id, opts.episode.id),
+      const consensus = await readOcrConsensus(jpeg, abort.signal, defaultTranscriptionReading, ocr.translate, lang, ocrIds, {
+        decider: transcriptionDeciderFor(opts.series.id, opts.episode.id), prefer: preferredTranscriptionFor(opts.series.id, opts.episode.id),
         onDecide: (id) => { progress.message = `Deciding transcription · ${liveAssistantName(id)}`; progress.engine = id; progress.model = liveAssistantName(id); updateJob(jobId, 'running', progress); appendJobLog(jobId, { step: 'Deciding transcription', engine: id, model: progress.model, request: progress.message }); },
         onTranslate: () => {
           progress.message = `Translating transcription · ${ocr.label}`;
@@ -574,7 +579,7 @@ export function startRegionOcr(opts: {
           const body = translated[0]?.translation.trim();
           if (!body) throw new AiJobError("Translation was empty.");
           const written = db.update(lines).set({
-            body, status: "needs_work", updatedBy: opts.user.id, updatedAt: now(),
+            body, bodyBy: ocr.label, status: "needs_work", updatedBy: opts.user.id, updatedAt: now(),
           }).where(and(
             eq(lines.id, saved.id), eq(lines.episodeId, opts.episode.id), eq(lines.revision, saved.revision),
           )).run();
@@ -650,7 +655,7 @@ export function startSourceRetranslation(opts: {
       if (!body) throw new AiJobError("Translation was empty. Previous English was preserved; retry the translation.");
       // Use the revision captured at acceptance, never a revision fetched after
       // the model responds: a concurrent source OR English edit must survive.
-      const result = db.update(lines).set({ body, status: "needs_work", updatedBy: opts.user.id, updatedAt: now() })
+      const result = db.update(lines).set({ body, bodyBy: ocrTranslatorLabel(model.engine, model.model), status: "needs_work", updatedBy: opts.user.id, updatedAt: now() })
         .where(and(eq(lines.id, line.id), eq(lines.episodeId, opts.episode.id), eq(lines.revision, opts.expectedRevision))).run();
       if (!result.changes) {
         const exists = db.select().from(lines).where(eq(lines.id, line.id)).get();
@@ -679,7 +684,10 @@ export async function insertSticky(opts: {
   invert?: boolean | null;
   /** Fill or refresh source on overlapping regions; leave English empty. */
   fillSource?: boolean;
+  /** The models that read the box's source and wrote its English, shown beside the text. */
+  origin?: { source?: string; body?: string };
 }): Promise<LineRow> {
+  const sourceBy = opts.origin?.source ?? "", bodyBy = opts.origin?.body ?? "";
   const matches = (await listLines(opts.episodeId)).filter(
     (l) => l.imageId === opts.imageId,
   );
@@ -749,6 +757,7 @@ export async function insertSticky(opts: {
         .update(lines)
         .set({
           source: opts.box.source,
+          sourceBy,
           sourceState: "read",
           ocrConfidence: opts.box.ocrConfidence ?? same.ocrConfidence,
           lineType: opts.box.lineType || same.lineType,
@@ -778,8 +787,9 @@ export async function insertSticky(opts: {
     ) {
       await db
         .update(lines)
-        .set({ body: opts.box.translation,
+        .set({ body: opts.box.translation, bodyBy,
           source: opts.box.source || same.source,
+          ...(opts.box.source && opts.box.source !== same.source ? { sourceBy } : {}),
           sourceState: opts.box.source ? "read" : same.sourceState,
           ocrConfidence: opts.box.ocrConfidence ?? null,
           status: "needs_work", updatedAt: now() })
@@ -816,6 +826,8 @@ export async function insertSticky(opts: {
     imageId: opts.imageId,
     body: opts.box.translation,
     source: opts.box.source,
+    sourceBy: opts.box.source ? sourceBy : "",
+    bodyBy: opts.box.translation ? bodyBy : "",
     sourceState: opts.box.source ? "read" : "unreadable",
     ocrConfidence: opts.box.ocrConfidence ?? null,
     lineType: opts.box.lineType,
@@ -870,6 +882,8 @@ export function applyLineTranslation(opts: {
   translation: string;
   reasoning?: string;
   userId?: string;
+  /** The translator's name, shown beside the English. */
+  bodyBy?: string;
 }): LineRow | undefined {
   const english = normalizeTranslation(opts.translation.trim());
   if (!english) return;
@@ -884,6 +898,7 @@ export function applyLineTranslation(opts: {
       .update(lines)
       .set({
         body: english,
+        bodyBy: opts.bodyBy ?? "",
         status: "needs_work",
         updatedBy: opts.userId ?? null,
         updatedAt: now(),
@@ -1044,7 +1059,6 @@ async function runTranscribeJob(
           await detectRegions(
             { path, bytes: raw, width, height },
             {
-              geometry: true,
               setup: job.detection?.setup,
               fusion: preferences(job.episodeId, opts.series.id).rtdetrNeedsSecondOpinion ? { rtdetrAlone: false } : undefined,
               conf: job.detection?.conf,
@@ -1152,11 +1166,11 @@ async function runTranscribeJob(
             consensus = await readOcrConsensus(
               jpeg,
               job.abort.signal,
-              defaultTranscriptionRead,
+              defaultTranscriptionReading,
               ocr.translate,
               job.lang,
               ocrIds,
-              { decider: transcriptionDeciderFor(opts.series.id, job.episodeId),
+              { decider: transcriptionDeciderFor(opts.series.id, job.episodeId), prefer: preferredTranscriptionFor(opts.series.id, job.episodeId),
                 silhouette: mask ? () => bubbleSilhouette(mask!, region.ocr) : undefined,
                 sfx: region.kind === "free" || Boolean(region.provenance?.backend?.startsWith("coo")),
                 onDecide: (id) => reportStep(job, { step: "Deciding transcription", engine: id, model: liveAssistantName(id) }),
@@ -1253,15 +1267,19 @@ async function runTranscribeJob(
             }
           }
           if (line.sourceState === "ignored") continue;
-          if (item.region.polygon) {
+          // Keep detector provenance even without a fitted balloon interior.
+          {
             const doc = getDoc(`region:${line.id}`, {});
             putDoc(job.episodeId, doc.id, {
-              ...doc.data, polygon: item.region.polygon,
+              ...doc.data,
               detectionKind: item.region.kind,
               ...(item.region.boxed ? { boxed: true } : {}),
               detectionProvenance: item.region.provenance,
               bubbleBounds: item.region.bubble,
-              geometryConfidence: item.region.geometryConfidence, geometryApproved: false,
+              ...(item.region.polygon ? {
+                polygon: item.region.polygon,
+                geometryConfidence: item.region.geometryConfidence, geometryApproved: false,
+              } : {}),
             }, doc.revision);
           }
           if (!ocrResolutionAccepted(item.consensus)) disagreements += 1;
@@ -1379,6 +1397,7 @@ async function runTranslateJob(
           const result = translated[n];
           const english = result?.translation || "";
           applyLineTranslation({
+            bodyBy: ocrTranslatorLabel(job.engine, job.model),
             episodeId: job.episodeId,
             lineId: batch[n].lineId,
             expectedRevision: batch[n].revision,
@@ -1865,6 +1884,7 @@ export async function translateRegion(opts: {
     },
   ];
   const existing = await listLines(opts.episode.id);
+  const origin = { source: ocrTranslatorLabel(engine, opts.model), body: ocrTranslatorLabel(models.translate.engine, models.translate.model) };
   const draft =
     target ??
     (await insertSticky({
@@ -1872,6 +1892,7 @@ export async function translateRegion(opts: {
       imageId: img.id,
       box: located[0],
       sortOrder: existing.length,
+      origin: { source: origin.source },
     }));
   if (!read.source) {
     if (target)
@@ -1904,9 +1925,11 @@ export async function translateRegion(opts: {
       .update(lines)
       .set({
         source: read.source,
+        sourceBy: origin.source,
         sourceState: "read",
         ocrConfidence: null,
         body: box.translation,
+        bodyBy: origin.body,
         status: "needs_work",
         updatedBy: opts.user.id,
         updatedAt: now(),
@@ -1943,6 +1966,7 @@ export async function translateRegion(opts: {
     box,
     sortOrder: existing.length,
     invert: await shouldInvertText(raw, box.x, box.y, box.w, box.h),
+    origin,
   });
 }
 
@@ -2201,6 +2225,8 @@ async function suggestLineAlternatives(opts: {
 }) {
   const models = regionAiSettings(preferences(opts.episode.id, opts.series.id).regionAi, { engine: opts.engine, model: opts.model || "" });
   let source = opts.line.source?.trim() || "";
+  // Only a source this step reads is written, so it is always the image model's.
+  let sourceBy = opts.line.sourceBy ?? "";
   if (!source) {
     opts.onProgress("Reading this region with the image model…");
     const imgs = await listImages(opts.episode.id);
@@ -2229,6 +2255,7 @@ async function suggestLineAlternatives(opts: {
       jpeg, lang: opts.lang, model: models.vision.model, abort: opts.abort,
     }, visionReadHandlers);
     source = read.source.trim();
+    sourceBy = ocrTranslatorLabel(models.vision.engine, models.vision.model);
     if (!source)
       throw new AiJobError(
         "Image model could not read this region. Existing text was preserved.",
@@ -2285,8 +2312,10 @@ async function suggestLineAlternatives(opts: {
       .update(lines)
       .set({
         source,
+        sourceBy,
         sourceState: "read",
         body: fresh,
+        bodyBy: ocrTranslatorLabel(opts.engine, opts.model),
         status: "needs_work",
         updatedBy: opts.user.id,
         updatedAt: now(),
@@ -2308,6 +2337,7 @@ async function suggestLineAlternatives(opts: {
         .update(lines)
         .set({
           source,
+          sourceBy,
           sourceState: "read",
           updatedBy: opts.user.id,
           updatedAt: now(),
@@ -2537,7 +2567,7 @@ export async function startFillMissing(opts: {
     if (bubble.width < 12 || bubble.height < 12) throw new AiJobError("Selection is too small");
     const jpeg = await maskedBubbleCrop(raw, bubble, signal);
     signal.throwIfAborted();
-    const consensus = await readOcrConsensus(jpeg, signal, defaultTranscriptionRead, ocr.translate, opts.lang, transcriptionIdsFor(opts.series.id, opts.episode.id), { decider: transcriptionDeciderFor(opts.series.id, opts.episode.id),
+    const consensus = await readOcrConsensus(jpeg, signal, defaultTranscriptionReading, ocr.translate, opts.lang, transcriptionIdsFor(opts.series.id, opts.episode.id), { decider: transcriptionDeciderFor(opts.series.id, opts.episode.id), prefer: preferredTranscriptionFor(opts.series.id, opts.episode.id),
       onDecide: (id) => tick(`Deciding transcription · ${liveAssistantName(id)}`) });
     if (consensus.decision) Object.assign(consensus.decision, { pageSourceStamp: sourceStamp, bounds: JSON.stringify([line.imageId, line.x, line.y, line.w, line.h]), sourceRevision: line.revision });
     return consensus;
@@ -2595,7 +2625,7 @@ export async function startFillMissing(opts: {
           abort.signal.throwIfAborted();
           for (const line of pageLines) {
             const body = translated.get(line.id);
-            if (body && writeFillMissingEnglish(opts.episode.id, line.id, body, opts.user.id))
+            if (body && writeFillMissingEnglish(opts.episode.id, line.id, body, opts.user.id, ocrTranslatorLabel(selected.engine, selected.model)))
               progress.englishFilled++;
             progress.completed++;
           }

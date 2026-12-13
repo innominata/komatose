@@ -1,5 +1,6 @@
 <script lang="ts">
   import { latestPageProofreadJob } from '$lib/pageProofread';
+  import { REVIEW_JOB_KINDS } from '$lib/jobRetention';
   type JobPage = { image_id?: string; state?: string; error?: string | null };
   type JobLog = {
     t?: number;
@@ -82,9 +83,10 @@
   const failed = $derived(jobs.filter((j) => j.state === "failed").length);
   const finished = $derived(
     jobs.filter((j) =>
-      ["completed", "failed", "cancelled", "interrupted"].includes(j.state),
+      !REVIEW_JOB_KINDS.includes(j.kind) && ["completed", "failed", "cancelled", "interrupted"].includes(j.state),
     ).length,
   );
+  const clearable = $derived(jobs.some(j => !REVIEW_JOB_KINDS.includes(j.kind)));
   const open = $derived(mode !== "collapsed");
   const latestCritique = $derived(latestPageProofreadJob(jobs));
   const latestReslice = $derived(jobs.find(j => j.kind === "reslice"));
@@ -100,7 +102,8 @@
     return () => clearTimeout(timer);
   });
 
-  function kindLabel(kind: string) {
+  function kindLabel(kind: string, payload?: Record<string, unknown>) {
+    if (payload?.method === 'localize') return kind === 'page-proofread-batch' ? 'Localize All Raw' : 'Localize Raw';
     return (
       {
         transcribe: "Transcribe",
@@ -211,7 +214,7 @@
       {@const prog = progressOf(current)}
       <span class="job-now">
         <span class="spin" aria-hidden="true"></span>
-        <b>{kindLabel(current.kind)} {(pageLabel(current) || "chapter").toLowerCase()}</b>
+        <b>{kindLabel(current.kind, current.payload)} {(pageLabel(current) || "chapter").toLowerCase()}</b>
         <span class="now-msg">{current.progress?.message ?? current.state}</span>
         {#if prog.total}<span class="bar"><i style={`width:${((prog.completed ?? 0) / (prog.total || 1)) * 100}%`}></i></span>{/if}
         {#if running > 1}<span>+{running - 1} more</span>{/if}
@@ -264,7 +267,7 @@
             {:else}<i class="bi bi-slash-circle" aria-hidden="true"></i>{/if}
           </span>
           <span class="jkind">
-            <b>{kindLabel(job.kind)}</b>
+            <b>{kindLabel(job.kind, job.payload)}</b>
             <small>{[page || "Chapter", job.created_at && elapsed(job) !== "0s" ? elapsed(job) : ""].filter(Boolean).join(" · ")}</small>
           </span>
           <span class="jmsg" title={job.error || job.progress?.message || ""}>
@@ -347,12 +350,12 @@
       <div class="list-foot">
         <span class="muted">{jobs.length} logged{#if running} · {running} running{/if}</span>
         <span>
-          <button type="button" class="small ghost" disabled={!finished} title="Remove finished jobs" onclick={() => onclear()}>Clear finished</button>
+          <button type="button" class="small ghost" disabled={!finished} title="Remove finished jobs; keep proofreader reviews" onclick={() => onclear()}>Clear finished</button>
           <button
             type="button"
             class="small ghost"
-            disabled={!jobs.length}
-            title="Remove every job from the list"
+            disabled={!clearable}
+            title="Remove jobs from the list; keep proofreader reviews"
             onclick={() => {
               if (running && !confirm(`${running} job(s) are still running. Remove them from the list too? They will not be stopped.`)) return;
               onclearall();

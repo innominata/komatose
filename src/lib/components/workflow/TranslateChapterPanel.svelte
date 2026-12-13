@@ -155,6 +155,7 @@
   <TranslationModelPicker
     value={translationModel}
     {engines}
+    lang={preferences.lang}
     disabled={!canEdit || busy || !translationModel}
     onchange={onsavetranslationmodel}
   />
@@ -175,6 +176,7 @@
     settings={preferences.regionAi}
     fallback={{ engine, model } as TaskEngine}
     {engines}
+    lang={preferences.lang}
     disabled={!canEdit || busy}
     embedded={embeddedModels}
     initialTab={modelsTab}

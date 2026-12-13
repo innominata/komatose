@@ -6,6 +6,10 @@ import {
 /** Display names for the local Qwen engines so pickers never collapse to "Qwen". */
 export const QWEN_38_27B_ID = 'qwen3.8-27b-q4';
 export const QWEN3_VL_ID = 'qwen3-vl-8b';
+/** The install target and the managed chat row it creates. */
+export const QWEN4_35B_TARGET = 'qwen4-35b-a3b';
+export const QWEN4_35B_ID = 'qwen4-35b-a3b-q4';
+export const QWEN4_35B_LABEL = 'Qwen 4 35B A3B';
 
 export const QWEN_38_27B_LABEL = 'Qwen 3.8 27B';
 export const QWEN3_VL_LABEL = 'Qwen3-VL';
@@ -24,6 +28,7 @@ export function qwenModelLabel(id: string): string {
 	if (!key) return QWEN_38_27B_LABEL;
 	if ((GEMMA4_CHAT_IDS as readonly string[]).includes(key)) return gemma4ModelLabel(key);
 	if (key === QWEN3_VL_ID) return QWEN3_VL_LABEL;
+	if (key === QWEN4_35B_ID) return QWEN4_35B_LABEL;
 	if (key === QWEN_38_27B_ID || key === `${QWEN_38_27B_ID} (default)`)
 		return QWEN_38_27B_LABEL;
 	return String(id).trim();

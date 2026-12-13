@@ -3,7 +3,7 @@ import type { LineRow } from "./types";
 import { canonicalModelId } from "./samTsL";
 import type { RegionData } from "./workflow";
 
-export const DIRECTOR_VERSION = 17;
+export const DIRECTOR_VERSION = 18;
 export function currentDirectorPresentation(
   line: LineRow,
   data: RegionData,
@@ -43,6 +43,11 @@ export const DIRECTOR_TASKS = [
   {
     id: "request-raw", label: "Request missing raw proofreads",
     description: "Paid proofreader task. Reuse existing readings; request only pages with no saved raw proofread",
+    stages: ["raw-proofread"],
+  },
+  {
+    id: "localize-raw", label: "Localize Raw",
+    description: "Use your series localization chat for missing raw readings, in page order. Reuse saved raw replies",
     stages: ["raw-proofread"],
   },
   {
@@ -121,7 +126,7 @@ export const cleanScope = (tasks: readonly DirectorTask[]): CleanScope => ({
   sfx: tasks.includes("clean-sfx"),
 });
 export const fullDirectorTasks = (tasks: readonly DirectorTask[]) =>
-  ALL_DIRECTOR_TASKS.filter(task => !['request-raw', 'proofread-followups', 'transcribe'].includes(task))
+  ALL_DIRECTOR_TASKS.filter(task => !['request-raw', 'localize-raw', 'proofread-followups', 'transcribe'].includes(task))
     .every((task) => tasks.includes(task));
 export type DirectorFinding = {
   code: string;
@@ -152,16 +157,23 @@ export type DirectorPolicy = {
   cleanFallbackModel: string;
   maskEngine: string;
   repairCycles: number;
+  /**
+   * Pages Director works on at once. Cleaning is not counted: it has its own lane,
+   * one page at a time, so the image models run in sequence beside the text work.
+   */
+  threads: number;
   requestTimeoutMs: number;
   tasks: DirectorTask[];
   savedProofreadsOnly: boolean;
 };
+export const MAX_DIRECTOR_THREADS = 8;
 export const DEFAULT_DIRECTOR_POLICY: DirectorPolicy = {
   fallbacks: [],
   cleanMethod: "auto",
   cleanFallbackModel: "",
   maskEngine: "auto",
   repairCycles: 3,
+  threads: 3,
   requestTimeoutMs: 180_000,
   tasks: SAVED_DIRECTOR_TASKS,
   savedProofreadsOnly: false,
@@ -190,14 +202,19 @@ export function directorPolicy(
     repairCycles: Number.isInteger(input.repairCycles)
       ? Math.max(1, Math.min(3, input.repairCycles!))
       : 3,
+    threads: Number.isInteger(input.threads)
+      ? Math.max(1, Math.min(MAX_DIRECTOR_THREADS, input.threads!))
+      : DEFAULT_DIRECTOR_POLICY.threads,
     requestTimeoutMs: Number.isFinite(input.requestTimeoutMs)
       ? Math.max(1000, Math.min(600_000, input.requestTimeoutMs!))
       : 180_000,
     savedProofreadsOnly: input.savedProofreadsOnly === true,
+    // Legacy all-task policies keep standard raw requests; the UI selects one reader.
     tasks: (Array.isArray(input.tasks)
-      ? ALL_DIRECTOR_TASKS.filter((task) => input.tasks!.includes(task))
+      ? ALL_DIRECTOR_TASKS.filter((task) => input.tasks!.includes(task) &&
+          (task !== 'localize-raw' || !input.tasks!.includes('request-raw')))
       : SAVED_DIRECTOR_TASKS).filter(task => input.savedProofreadsOnly !== true ||
-        !['clean-bubbles', 'clean-hard', 'clean-sfx', 'proof', 'request-raw', 'proofread-followups', 'transcribe'].includes(task)),
+        !['clean-bubbles', 'clean-hard', 'clean-sfx', 'proof', 'request-raw', 'localize-raw', 'proofread-followups', 'transcribe'].includes(task)),
   };
 }
 export const directorStatusLabel = (state: string) =>
@@ -210,3 +227,12 @@ export const directorStatusLabel = (state: string) =>
     stale: "Stale",
     partial: "Selected tasks done",
   })[state] || state;
+
+/** Latin letters, digits and punctuation only: nothing for the translator to do. */
+export function latinOrNumbersOnly(source: string) {
+  const text = source.normalize("NFKC").trim();
+  if (!/[\p{L}\p{N}]/u.test(text)) return false;
+  return [...text].every(
+    (ch) => !/\p{L}/u.test(ch) || /\p{Script=Latin}/u.test(ch),
+  );
+}

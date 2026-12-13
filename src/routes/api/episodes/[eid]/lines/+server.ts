@@ -1,4 +1,5 @@
 import { and, eq } from "drizzle-orm";
+import { MANUAL_ORIGIN } from "$lib/textOrigin";
 import { acceptedRegionKind } from "$lib/server/workflowService";
 import { json } from "@sveltejs/kit";
 import { logActivity } from "$lib/server/activity";
@@ -80,6 +81,8 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
       source: body.source || "",
       sourceState: body.sourceState || (body.source ? "read" : "unreadable"),
       ignoreReason: body.ignoreReason || "",
+      sourceBy: body.source ? textOrigin(body.sourceBy) : "",
+      bodyBy: body.body ? textOrigin(body.bodyBy) : "",
       revision: 0,
       lineType: (body.lineType || "plain") as LineType,
       status: body.status || "none",
@@ -115,6 +118,11 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
     return fail(statusOf(e), messageOf(e));
   }
 };
+
+/** A new region's text is a person's unless the page says which model read it. */
+function textOrigin(by: unknown) {
+  return typeof by === "string" && by.length <= 200 ? by : MANUAL_ORIGIN;
+}
 
 export const PATCH: RequestHandler = async ({ locals, params, request }) => {
   try {

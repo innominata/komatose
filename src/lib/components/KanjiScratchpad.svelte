@@ -17,7 +17,7 @@
   let error = $state("");
   let busy = $state(false);
   let painted = $state(false);
-  let history: ImageData[] = [];
+  let history = $state<ImageData[]>([]);
   let painting = false;
   let last: { x: number; y: number } | null = null;
   let abort: AbortController | undefined;

@@ -83,6 +83,8 @@ export function validateManagedLaunch(raw: unknown): ManagedLaunch {
     "-n",
     "--fit",
     "-fit",
+    "--fit-target",
+    "-fitt",
     "--split-mode",
     "-sm",
     "--tensor-split",
@@ -92,9 +94,14 @@ export function validateManagedLaunch(raw: unknown): ManagedLaunch {
     "--reasoning-budget",
     "--reasoning-effort",
   ]);
+  // Tuning switches that take no value: the model's own chat template, and
+  // mixture-of-experts weights kept in system memory.
+  flags.add("--n-cpu-moe").add("-ncmoe");
+  const switches = new Set(["--jinja", "--cpu-moe", "-cmoe"]);
   for (let i = 0; i < r.extraArgs.length; i++) {
     const token = String(r.extraArgs[i]);
     const [flag] = token.split("=");
+    if (switches.has(token)) continue;
     if (!flags.has(flag))
       throw new Error(`Unsupported advanced argument: ${flag}`);
     if (!token.includes("=")) {
@@ -114,7 +121,8 @@ export function validateManagedLaunch(raw: unknown): ManagedLaunch {
     port: int("port", 1, 65535),
     device: str("device", true),
     contextSize: int("contextSize", 512, 2097152),
-    gpuLayers: int("gpuLayers", 0, 999),
+    // -1 leaves -ngl unset so llama.cpp (-fit) decides how much of the model goes on the card.
+    gpuLayers: int("gpuLayers", -1, 999),
     slots: int("slots", 1, 128),
     startOnBoot: r.startOnBoot,
     extraArgs: [...r.extraArgs] as string[],

@@ -17,7 +17,7 @@ export type GpuServiceRef = {
 	pid?: number;
 };
 
-export type GpuWorkerId = 'cleaning-worker' | 'ocr-worker' | 'translation-worker';
+export type GpuWorkerId = 'cleaning-worker' | 'ocr-worker' | 'translation-worker' | 'reader-training';
 
 export type GpuWorkerRow = {
 	id: GpuWorkerId;

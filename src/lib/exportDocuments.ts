@@ -1,4 +1,5 @@
 export const EXPORT_DOCUMENTS = [
+  { id: 'typeset-script.txt', label: 'Korean / Typeset English rows (all completed chapters)', mime: 'text/plain' },
   { id: 'bilingual.txt', label: 'Bilingual script', mime: 'text/plain' },
   { id: 'english.txt', label: 'English script', mime: 'text/plain' },
   { id: 'chapter.json', label: 'Chapter JSON', mime: 'application/json' },

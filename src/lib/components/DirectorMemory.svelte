@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { MAX_DIRECTOR_THREADS } from "$lib/director";
   let {
     apiBase,
     models,
@@ -247,6 +248,19 @@
         <p>
           Temporary request failures receive up to two retries. Only configured
           models are used.
+        </p>
+        <label
+          >Director threads <input
+            type="number"
+            min="1"
+            max={MAX_DIRECTOR_THREADS}
+            bind:value={memory.data.policy.threads}
+          /></label
+        >
+        <p>
+          Pages read, classified, translated and fitted at once. Cleaning runs
+          beside them in its own lane, one page at a time, so the image models
+          never overlap. Final checks wait for both.
         </p>
       </details>
       <div class="buttons">

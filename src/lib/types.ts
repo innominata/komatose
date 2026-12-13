@@ -83,6 +83,10 @@ export type LineRow = {
 	ocrConfidence?: number | null;
 	sourceState?: string;
 	ignoreReason?: string;
+	/** The model name, or "manual", that wrote the source; empty when unknown. */
+	sourceBy?: string;
+	/** The model name, or "manual", that wrote the English; empty when unknown. */
+	bodyBy?: string;
 	revision?: number;
 	id: string;
 	episodeId: string;

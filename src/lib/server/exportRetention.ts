@@ -1,7 +1,4 @@
-import { unlinkSync } from "node:fs";
-import { join } from "node:path";
 import type Database from "better-sqlite3";
-import { DATA_DIR } from "./paths";
 
 const LIVE = new Set(["running", "queued", "cancelling"]);
 
@@ -111,42 +108,5 @@ function safeParse(payload: string): ExportJobFields {
     return exportJobPayload(JSON.parse(payload || "{}"));
   } catch {
     return exportJobPayload({});
-  }
-}
-
-/** Hashes no longer mentioned by a page, a font, or a remaining job. */
-export function unreferencedAssets(db: Database.Database, hashes: string[]): string[] {
-  const page = db.prepare(
-    "SELECT 1 FROM workflow_docs WHERE id>='page:' AND id<'page;' AND instr(data,?)>0 LIMIT 1",
-  );
-  const job = db.prepare(
-    "SELECT 1 FROM workflow_jobs WHERE instr(progress,?)>0 OR instr(payload,?)>0 LIMIT 1",
-  );
-  const font = db.prepare(
-    "SELECT 1 FROM font_assets WHERE hash=? UNION ALL SELECT 1 FROM global_font_assets WHERE hash=? LIMIT 1",
-  );
-  const pattern = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='global_pattern_assets'").get()
-    ? db.prepare('SELECT 1 FROM global_pattern_assets WHERE hash=? LIMIT 1') : null;
-  const director = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='director_assets'").get()
-    ? db.prepare('SELECT 1 FROM director_assets WHERE hash=? LIMIT 1') : null;
-  const freed: string[] = [];
-  const memory = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='director_memory_assets'").get()
-    ? db.prepare('SELECT 1 FROM director_memory_assets WHERE hash=? LIMIT 1') : null;
-  for (const hash of new Set(hashes)) {
-    if (!/^[a-f0-9]{64}$/.test(hash)) continue;
-    if (font.get(hash, hash) || pattern?.get(hash) || page.get(hash) || job.get(hash, hash) || director?.get(hash) || memory?.get(hash)) continue;
-    freed.push(hash);
-  }
-  return freed;
-}
-
-export function unlinkAssetFiles(hashes: string[]) {
-  for (const hash of hashes) {
-    if (!/^[a-f0-9]{64}$/.test(hash)) continue;
-    try {
-      unlinkSync(join(DATA_DIR, "workflow", "assets", hash));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
   }
 }

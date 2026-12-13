@@ -7,7 +7,7 @@
   let x = $state(0);
   let y = $state(0);
   let dragging = $state<{ pointer: number; x: number; y: number } | null>(null);
-  const reply = $derived(renderSafeMarkdown(unwrapProofreadCritique(job.progress?.critique || ''), { breaks: true }));
+  const reply = $derived(renderSafeMarkdown((job.payload?.method === 'localize' ? job.progress?.critique || '' : unwrapProofreadCritique(job.progress?.critique || '')), { breaks: true }));
 
   function startDrag(event: PointerEvent) {
     if ((event.target as HTMLElement).closest('button')) return;
@@ -27,6 +27,7 @@
 <div class="saved-proofread-window" role="dialog" aria-label={`Saved ${pageProofreadCall(job)} proofreader reply`} style:left={`${x}px`} style:top={`${y}px`}>
   <header role="toolbar" aria-label="Move saved reply" onpointerdown={startDrag} onpointermove={moveDrag} onpointerup={stopDrag} onpointercancel={stopDrag}>
     <div><strong>{pageProofreadCall(job)} proofread reply</strong><small>{new Date(job.created_at ?? Date.now()).toLocaleString()}{job.progress?.pageGeometry?.stale?` · Stale — ${job.progress.pageGeometry.reason.toLowerCase()}`:''}</small></div>
+    {#if job.payload?.method === 'localize' && job.payload.conversationId}<a href={`/chat?conversation=${job.payload.conversationId}`} target="_blank" rel="noreferrer">Open chat</a>{/if}
     <button type="button" aria-label="Close saved reply" onclick={onclose}>Close</button>
   </header>
   <div class="body">

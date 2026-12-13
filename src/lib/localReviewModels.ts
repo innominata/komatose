@@ -12,6 +12,12 @@ export const LOCAL_REVIEW_MODELS = [
 ] as const;
 
 export type LocalReviewModelId = typeof LOCAL_REVIEW_MODELS[number]['id'];
+/** A Nova checkpoint fine-tuned on one series' lettering (Series → Font readers). */
+export type FontReaderId = `reader-${string}`;
+export type ReviewModelId = LocalReviewModelId | FontReaderId;
+export function isFontReaderId(id: string): id is FontReaderId {
+  return /^reader-[a-z0-9][a-z0-9-]{0,62}$/.test(id);
+}
 export function localReviewModel(id: string) {
   return LOCAL_REVIEW_MODELS.find(model => model.id === id);
 }

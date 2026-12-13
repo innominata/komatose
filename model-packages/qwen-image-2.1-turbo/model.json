@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "id": "qwen-image-2.1-turbo",
+  "name": "Qwen Image 2.1 Turbo",
+  "revision": "1",
+  "access": "local_http",
+  "adapter": {
+    "id": "image-editor"
+  },
+  "config": {
+    "backend": "qwen-image-2.1-turbo",
+    "aliases": [
+      "qwen-image-2.1-turbo"
+    ]
+  },
+  "service": {
+    "id": "image-editor-service"
+  },
+  "setup": {
+    "executable": "python3",
+    "args": [
+      "{root}/scripts/install-qwen-image-21-turbo.py"
+    ]
+  },
+  "dependencies": [
+    "env-workflow"
+  ],
+  "environment": [
+    "SCAN_IMAGE_MODELS_DIR",
+    "SCAN_REVIEW_LLAMA_SERVER"
+  ],
+  "artifactDirectories": [
+    {
+      "path": "{root}/data/models/image",
+      "rootEnv": "SCAN_IMAGE_MODELS_DIR",
+      "subdirectory": "qwen-image-2.1-turbo"
+    }
+  ]
+}

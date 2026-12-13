@@ -629,6 +629,11 @@ export async function upscalePages(
 
 /** Upscaling a chapter takes seconds a page, so it runs as a job with the page-edit lock held. */
 export function startUpscalePages(ctx: Ctx, scale: unknown, imageIds?: string[]) {
+  return { jobId: runUpscaleJob(ctx, scale, imageIds).jobId };
+}
+
+/** Upscale as a background job. `done` settles with the pages, or undefined if it did not complete. */
+export function runUpscaleJob(ctx: Ctx, scale: unknown, imageIds?: string[]): { jobId: string; done: Promise<ImageRow[] | undefined> } {
   const factor = Number(scale) as UpscaleScale;
   if (!UPSCALE_SCALES.includes(factor)) throw new PageEditError("Upscale by 1, 2 or 4");
   const blocking = sqlite
@@ -641,10 +646,12 @@ export function startUpscalePages(ctx: Ctx, scale: unknown, imageIds?: string[])
   const abort = new AbortController();
   upscaleAborts.set(ctx.episode.id, abort);
   updateJob(jobId, "running", { message: "Loading the upscaler…", completed: 0, total: 0 });
-  void (async () => {
+  const done = (async (): Promise<ImageRow[] | undefined> => {
+    let upscaled: ImageRow[] | undefined;
     try {
       await runWithJob({ jobId, step: "upscale" }, async () => {
         const images = await upscalePages(ctx, factor, { imageIds, jobId, abort: abort.signal });
+        upscaled = images;
         const count = imageIds?.length ?? images.length;
         updateJob(jobId, "completed", {
           message: factor === 1 ? `Cleaned up ${count} pages at their own size.` : `Upscaled ${count} pages ×${factor}.`,
@@ -660,8 +667,9 @@ export function startUpscalePages(ctx: Ctx, scale: unknown, imageIds?: string[])
       pageEditLocks.delete(ctx.episode.id);
       upscaleAborts.delete(ctx.episode.id);
     }
+    return upscaled;
   })();
-  return { jobId };
+  return { jobId, done };
 }
 
 export function cancelUpscalePages(episodeId: string) {

@@ -12,6 +12,7 @@ import { llamaServerBin, vulkanLlamaEnv } from './gpuMode';
 import { devicePref, estimateNeedMiB, resolveDevice, torchDeviceEnv } from './computeDevices';
 import type { ResolvedDevice } from '../computeDevices';
 import { aiParallelRequests } from './aiParallel';
+import { processHoldsGpu } from './residentInference';
 
 export type TranslationMessage = { role: 'system' | 'user'; content: string };
 export type TranslationRequest = {
@@ -41,6 +42,11 @@ state.waiters ??= [];
 state.active ??= 0;
 state.activeKey ??= '';
 const setting = (model: TranslationModel, suffix: string) => (process.env[`${model.envPrefix}_${suffix}`] || '').trim();
+
+/** A mixture-of-experts translator keeps its experts in RAM unless `<envPrefix>_CPU_MOE=0`. */
+export const cpuMoe = (model: TranslationModel) => !!model.cpuMoe && setting(model, 'CPU_MOE') !== '0';
+/** Roughly the share of a 30B-A3B GGUF that is not expert weights. */
+const CPU_MOE_VRAM_SHARE = 0.12;
 
 export function translationModelsDir() {
   return process.env.SCAN_TRANSLATION_MODELS_DIR || join(DATA_DIR, 'models/translation');
@@ -96,7 +102,8 @@ export function translationModelConfig(model: TranslationModel) {
 
 /** Saved choice per translator; SCAN_TRANSLATION_DEVICE remains the Auto answer for llama-server. */
 function translationDevice(model: TranslationModel, runtime: 'llama' | 'torch', path: string): ResolvedDevice {
-  const need = estimateNeedMiB([path], 512);
+  // With the experts in RAM, the GPU holds attention, shared weights and the cache: a fraction of the file.
+  const need = cpuMoe(model) ? Math.ceil(estimateNeedMiB([path], 0) * CPU_MOE_VRAM_SHARE) + 1024 : estimateNeedMiB([path], 512);
   if (runtime === 'torch') return resolveDevice('torch', devicePref(model.id), need, { env: 'env-review' });
   const legacy = (process.env.SCAN_TRANSLATION_DEVICE || '').trim();
   return resolveDevice('llama', devicePref(model.id), need, { legacy: legacy || undefined });
@@ -164,6 +171,19 @@ export async function stopTranslationRuntime() {
   });
 }
 
+/**
+ * Stop the translation worker when no request is using or waiting for it; with `gpuOnly`,
+ * only when it holds a GPU. Returns its label if it stopped. The next request starts it again.
+ */
+export async function stopIdleTranslationRuntime(gpuOnly = false): Promise<string | undefined> {
+  if (state.active || state.waiters.length) return undefined;
+  const worker = translationWorkerStatus();
+  if (!worker.running) return undefined;
+  if (gpuOnly && !processHoldsGpu(worker.pid)) return undefined;
+  await stopTranslationRuntime();
+  return worker.detail || 'Translation worker';
+}
+
 async function freePort() {
   const server = createServer();
   await new Promise<void>((resolve, reject) => {
@@ -188,7 +208,9 @@ async function connection(model: TranslationModel, signal: AbortSignal): Promise
   if (current?.key === key && current.child.exitCode === null && current.child.signalCode === null && !current.child.killed)
     return current;
   if (starting?.key !== key) {
-    const ready = launch(model, cfg, slots, key, signal);
+    // Decouple server startup from the first caller's abort so other waiters aren't killed.
+    const launchSignal = new AbortController().signal;
+    const ready = launch(model, cfg, slots, key, launchSignal);
     starting = { key, ready };
     void ready.catch(() => {}).finally(() => { if (starting?.ready === ready) starting = undefined; });
   }
@@ -228,6 +250,7 @@ async function launch(
       '--api-key', token, '--jinja', '-c', String(8192 + 1024 * (slots - 1)), '-np', String(slots),
       ...(slots > 1 ? ['-kvu'] : []), '-b', '512', '-ub', '128',
       '-t', threads, '-dev', cfg.device, '-ngl', cfg.device === 'none' ? '0' : '999', '-fit', 'off',
+      ...(cpuMoe(model) && cfg.device !== 'none' ? ['--cpu-moe'] : []),
       ...(model.profile === 'shisa' ? ['--reasoning', 'off', '--reasoning-budget', '0'] : []),
       ...(model.profile === 'translategemma' ? ['--chat-template-file', join(ROOT, 'ocr/translategemma-ja-en.jinja')] : []),
     ];
@@ -336,7 +359,7 @@ function sendTranslation(model: TranslationModel, request: TranslationRequest, a
       signal.throwIfAborted();
       return result;
     } finally {
-      if (signal.aborted) await stopTranslationRuntime();
+      if (signal.aborted && state.active <= 1) await stopTranslationRuntime();
       clearTimeout(state.idle);
       state.idle = setTimeout(() => { if (!state.active) void stopTranslationRuntime(); }, 5 * 60_000);
       state.idle.unref();

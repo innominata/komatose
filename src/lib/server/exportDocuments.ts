@@ -28,6 +28,32 @@ function savedDefaults(snapshot: ExportSnapshot): Partial<Preferences> {
   return { ...series?.data, ...chapter?.data, regionKinds: series?.data?.regionKinds };
 }
 
+/** Use the same current page completion marks as finished artwork exports. */
+export function isCompletedScriptChapter(snapshot: ExportSnapshot): boolean {
+  return snapshot.pages.length > 0 && !snapshot.issues.some(issue =>
+    (issue as { code?: string } | null)?.code === 'step-complete');
+}
+
+/** Plain, paired rows of saved lettering, without scene notes or region metadata. */
+export function typesetScript(snapshots: ExportSnapshot[]): string {
+  const singleLine = (text: string | null | undefined) => (text ?? '').replace(/\s+/gu, ' ').trim();
+  const pages: string[] = [];
+  for (const snapshot of snapshots.filter(isCompletedScriptChapter)) {
+    const title = singleLine(snapshot.episode.title);
+    const number = title.match(/^(?:chapter|ch\.?|episode|ep\.?)\s*(\d+(?:\.\d+)?)/i)?.[1];
+    const chapter = `Chapter ${number ?? title}`;
+    for (const [index, page] of snapshot.pages.entries()) {
+      const rows = [...page.regions]
+        .filter(region => region.line.sourceState !== 'ignored' && region.data.renderEnabled !== false)
+        .sort((a, b) => a.line.sortOrder - b.line.sortOrder || a.line.id.localeCompare(b.line.id))
+        .filter(region => region.line.body.trim())
+        .map(region => `${singleLine(region.line.source)}\t${singleLine(region.line.body)}`);
+      pages.push([`${chapter} Page ${page.image.pageNumber ?? index + 1}`, 'Korean\tTypeset English', ...rows].join('\n'));
+    }
+  }
+  return pages.length ? `${pages.join('\n\n')}\n` : '';
+}
+
 export function chapterScript(snapshot: ExportSnapshot, bilingual: boolean, options: boolean | ScriptExportOptions = true): string {
   const { includeSceneNotes, includeEmptyPages, includeIds } = resolveScriptOptions(options);
   const prefs = savedDefaults(snapshot);
@@ -83,7 +109,9 @@ export function exportDocument(snapshots: ExportSnapshot[], id: ExportDocumentId
   const definition = EXPORT_DOCUMENTS.find(file => file.id === id)!;
   let text: string;
   let filename: string = id;
-  if (id === 'bilingual.txt' || id === 'english.txt') {
+  if (id === 'typeset-script.txt') {
+    text = typesetScript(snapshots);
+  } else if (id === 'bilingual.txt' || id === 'english.txt') {
     text = snapshots.map(snapshot => chapterScript(snapshot, id === 'bilingual.txt', scriptOptions)).join('\n\n========== NEXT CHAPTER ==========\n\n');
   } else if (id === 'chapter.json') {
     text = JSON.stringify(snapshots.length === 1 ? snapshots[0] : { chapters: snapshots }, null, 2);

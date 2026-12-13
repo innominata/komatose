@@ -67,10 +67,19 @@
   }
 
   $effect(() => {
-    dialog?.showModal();
+    let active = true;
+    if (dialog && !dialog.open) dialog.showModal();
     pick = current ?? "";
     void load();
-    void fetch(`${apiBase}/workflow?postprocess=1`).then((r) => r.json()).then((d) => (defaultMethod = d.method)).catch(() => {});
+    void fetch(`${apiBase}/workflow?postprocess=1`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error("Could not load post-process default"))))
+      .then((d) => {
+        if (active) defaultMethod = d.method;
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
   });
 
   async function apply() {

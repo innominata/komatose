@@ -2645,6 +2645,30 @@ test("Arc warp preview moves glyphs and PSD stores Warp Text", async () => {
   assert.equal(layer.text!.warp!.rotate, "horizontal");
 });
 
+test("baseline patterns export as editable PSD character shifts scaled with autofit", async () => {
+  const { applyBaselinePattern } = await import('../src/lib/charStyles');
+  const img = (await listImages('e'))[0];
+  const original = (await listLines('e'))[0];
+  const source = await preparePage(series, episode, img);
+  const line = { ...original, body: 'BOOM', x: 0.05, y: 0.1, w: 0.7, h: 0.4 };
+  const style = { ...DEFAULT_STYLE, fontId: ttf.font.id, size: 100, minSize: 6 };
+  for (const mode of ['random', 'alternating'] as const) {
+    const samples = [0, 0.25, 0.75, 1];
+    const charRuns = applyBaselinePattern([], line.body, 0, 4, mode, 50, style.size, () => samples.shift()!);
+    const layout = await fitText(line, { charRuns, charRunsBody: line.body }, img, style, 144);
+    assert.ok(layout.size < style.size, 'exercise autofit shrinkage');
+    assert.ok(layout.charStyles && layout.rows.some(r => r.pieces));
+    const page = { image: img, source: source.data, sourceRevision: source.revision, dpi: 144,
+      regions: [{ line, data: { style, charRuns, charRunsBody: line.body, layout }, revision: 1 }] };
+    const psd = readPsd(await finishedPsd(page, await renderPage(page)), { useImageData: true });
+    const text = psd.children!.find(c => c.text)!.text!;
+    assert.equal(text.text.replace(/\r/g, ''), 'BOOM');
+    const shifts = text.styleRuns!.flatMap(r => Array(r.length).fill(r.style.baselineShift));
+    const expected = charRuns.flatMap(r => Array(r.end - r.start).fill(r.style.baselineShift! * layout.size / style.size));
+    expected.forEach((shift, i) => assert.ok(Math.abs(shifts[i] - shift) < 0.001, `${mode}: ${shifts[i]} versus ${shift}`));
+  }
+});
+
 test("character styles paint per glyph and become PSD style runs; path text exports as Photoshop type on a path", async () => {
   const img = (await listImages("e"))[0];
   const original = (await listLines("e"))[0];
@@ -4392,6 +4416,9 @@ for line in sys.stdin:
     assert.equal(commands.filter(cmd => cmd === "ocr").length, 0, "legacy Paddle recognizer is not used");
     const drafts = await listLines("auto-e");
     assert.equal(drafts.length, 3);
+    const detectedData = drafts.map(line => getDoc<RegionData>(`region:${line.id}`, {}).data);
+    assert.ok(detectedData.every(data => data.polygon === undefined), 'transcription does not fit bubble geometry');
+    assert.deepEqual(detectedData.map(data => data.detectionKind).sort(), ['bubble', 'bubble', 'free'], 'detector metadata survives without a fitted polygon');
     assert.deepEqual(drafts.map(l => l.source).sort(), ["", "こんにちは", "こんにちは"]);
     assert.deepEqual(drafts.map(l => l.body).sort(), ["", "EN こんにちは", "EN こんにちは"]);
 
@@ -6023,6 +6050,7 @@ test("public preview mint rotate revoke and guest PNG", async () => {
   assert.equal(png[1], 0x50);
   const guest = await GET({
     params: { token: first.token, id: "p" },
+    url: new URL("http://localhost/p/token/i/p"),
   } as any);
   assert.equal(guest.status, 200);
   assert.equal(guest.headers.get("content-type"), "image/png");
@@ -6038,7 +6066,7 @@ test("public preview mint rotate revoke and guest PNG", async () => {
   const next = await rotated.json();
   assert.ok(next.token);
   assert.notEqual(next.token, first.token);
-  const stale = await GET({ params: { token: first.token, id: "p" } } as any);
+  const stale = await GET({ params: { token: first.token, id: "p" }, url: new URL("http://localhost/p/token/i/p") } as any);
   assert.equal(stale.status, 404);
   const revoked = await POST({
     locals,
@@ -6050,7 +6078,7 @@ test("public preview mint rotate revoke and guest PNG", async () => {
     }),
   } as any);
   assert.equal((await revoked.json()).token, null);
-  const gone = await GET({ params: { token: next.token, id: "p" } } as any);
+  const gone = await GET({ params: { token: next.token, id: "p" }, url: new URL("http://localhost/p/token/i/p") } as any);
   assert.equal(gone.status, 404);
 });
 

@@ -201,6 +201,17 @@ test("Qwen request options are opt-in; row configuration persists and credential
   }
 });
 
+test("a launch with gpuLayers -1 leaves -ngl unset so llama.cpp's fit places the model", async () => {
+  const row = await managed("auto-fit-model");
+  const fit = { ...row, managedLaunch: { ...row.managedLaunch!, gpuLayers: -1, extraArgs: ["--jinja", "-fit", "on", "--fit-target", "2048"] } } as ModelRow;
+  const args = manager.managedLaunchArgs(fit);
+  assert.ok(!args.includes("-ngl"), "no explicit layer count");
+  assert.ok(args.includes("-dev"));
+  assert.ok(args.includes("--fit-target"));
+  assert.ok(manager.managedLaunchArgs(row).includes("-ngl"), "a fixed count is still passed");
+  assert.throws(() => validateManagedLaunch({ ...row.managedLaunch!, gpuLayers: -2 }), /Invalid gpuLayers/);
+});
+
 test("launch validation and generic arguments exclude Qwen tuning and conflicting flags", async () => {
   const row = await managed("generic-model");
   const r = row.managedLaunch!;
@@ -219,6 +230,10 @@ test("launch validation and generic arguments exclude Qwen tuning and conflictin
       /Unsupported/,
     );
   assert.throws(() => validateManagedLaunch({ ...r, port: 0 }), /port/);
+  // The Qwen 4 35B A3B installer's launch: value-less switches and the MoE offload count.
+  assert.deepEqual(validateManagedLaunch({ ...r, extraArgs: ["--jinja", "--cpu-moe", "-fa", "on", "--n-cpu-moe", "20"] }).extraArgs,
+    ["--jinja", "--cpu-moe", "-fa", "on", "--n-cpu-moe", "20"]);
+  assert.throws(() => validateManagedLaunch({ ...r, extraArgs: ["--jinja=x"] }), /Unsupported/);
   const other = await managed("other-model");
   assert.throws(
     () =>

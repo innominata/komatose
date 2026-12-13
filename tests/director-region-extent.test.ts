@@ -8,7 +8,7 @@ import sharp from "sharp";
 process.env.SCAN_ROOT = await mkdtemp(join(tmpdir(), "scan-region-extent-"));
 process.env.DATABASE_URL = join(process.env.SCAN_ROOT, "data/test.db");
 
-const { extendClippedRegions, relocateEmptyRegions, letteringInBox, textBlocks, containedFragments } = await import("../src/lib/server/directorAutomation");
+const { unboxedFrom, extendClippedRegions, relocateEmptyRegions, letteringInBox, textBlocks, containedFragments } = await import("../src/lib/server/directorAutomation");
 const { getDoc, putDoc, storeAsset } = await import("../src/lib/server/workflowStore");
 const save = (id: string, data: unknown) => putDoc(null, id, data, getDoc(id, {}).revision);
 
@@ -52,6 +52,19 @@ test("a region boxed around one glyph of a spaced SFX is refit to the whole SFX,
   assert.ok(Math.abs(edit.x + edit.w - 0.815) < 0.005, `right edge ${edit.x + edit.w}`);
   assert.ok(Math.abs(edit.y - 0.69) < 0.005 && Math.abs(edit.y + edit.h - 0.75) < 0.005, "snapped to the glyph rows");
   assert.equal(edit.polygon.length, 4);
+});
+
+test("growing a region to its lettering never drops part of the box it had", async () => {
+  // The detector sees only the right word of a two-word line, and a taller mark than the box was.
+  const mask = await maskAsset([[600, 690, 120, 60]]);
+  save("page:page", { prepared: mask });
+  const ctx: any = { run: { id: "run", policy: "{}" }, signal: new AbortController().signal, imageOperation: async () => ({ artifact: mask }) };
+  // The box spans both words (x .4-.72) but is too short for the mark.
+  const edits = await extendClippedRegions(ctx, "page", [line("wide", 0.4, 0.7, 0.32, 0.02)]);
+  assert.equal(edits.length, 1);
+  assert.ok(edits[0].x <= 0.4 + 1e-9, `left edge kept: ${edits[0].x}`);
+  assert.ok(edits[0].x + edits[0].w >= 0.72 - 1e-9, "right edge kept");
+  assert.ok(edits[0].y < 0.7 || edits[0].y + edits[0].h > 0.72, "grew to take in the taller mark");
 });
 
 test("a region is never refit into another region, nor when it is locked", async () => {
@@ -179,4 +192,14 @@ test("a proofreader quote shortened with an ellipsis still counts as quoted, in 
   assert.equal(quotedIn(critique, "it is blank gradient background ... The target area"), false, "pieces must be in order");
   assert.equal(quotedIn(critique, "The target area ... is lettering"), false, "every piece must appear");
   assert.equal(quotedIn(critique, "... not ..."), false, "a few words do not make a quote");
+});
+
+test("lettering a raw proofread lists as unboxed is read from its reply, and nothing else", () => {
+  const reply = `[1] 걔들 실종됐어? 몰랐네. | They went missing? I had no idea.\n[4] 콰 | BA-\nUnboxed:\n[second panel, right of region 4, split from the same SFX] 앙 | -ANG!\n[sign] 시장 만세 | Long live the mayor\nUncertain: [4] — The SFX is split across the box.`;
+  assert.deepEqual(unboxedFrom(reply), [
+    "[second panel, right of region 4, split from the same SFX] 앙 | -ANG!",
+    "[sign] 시장 만세 | Long live the mayor",
+  ]);
+  assert.deepEqual(unboxedFrom("[1] 안녕 | Hello"), []);
+  assert.deepEqual(unboxedFrom(undefined), []);
 });

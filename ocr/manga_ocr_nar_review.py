@@ -6,7 +6,8 @@ import io
 import json
 import os
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 from pathlib import Path
 
 
@@ -59,6 +60,8 @@ def main():
         def read_ids(image):
             return backend.ids([np.asarray(image, np.uint8)])
 
+    infer_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def reply(self, status, data):
             body = json.dumps(data, ensure_ascii=False).encode()
@@ -88,10 +91,12 @@ def main():
                     self.reply(400, {"error": "Invalid OCR request"})
                     return
                 req = json.loads(self.rfile.read(size))
-                image = Image.open(io.BytesIO(base64.b64decode(req["image"], validate=True))).convert("RGB")
+                image = Image.open(io.BytesIO(base64.b64decode(req["image"], validate=True)))
                 if image.width * image.height > 20_000_000:
                     raise ValueError("Crop exceeds 20 megapixels")
-                text = vocab.decode(read_ids(image).tolist())[0]
+                image = image.convert("RGB")
+                with infer_lock:
+                    text = vocab.decode(read_ids(image).tolist())[0]
                 self.reply(200, {"source": text.strip()})
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -99,7 +104,7 @@ def main():
                 self.reply(500, {"error": str(exc)[:1000]})
 
     print(f"Manga OCR NAR Small ready on {device}", flush=True)
-    HTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
 
 
 if __name__ == "__main__":

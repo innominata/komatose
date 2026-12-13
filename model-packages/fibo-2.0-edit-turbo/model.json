@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "id": "fibo-2.0-edit-turbo",
+  "name": "Fibo 2.0 Edit Turbo",
+  "revision": "1",
+  "access": "local_http",
+  "adapter": {
+    "id": "image-editor"
+  },
+  "config": {
+    "backend": "fibo-2.0-edit-turbo",
+    "aliases": [
+      "fibo2-edit-turbo"
+    ]
+  },
+  "service": {
+    "id": "image-editor-service"
+  },
+  "setup": {
+    "executable": "python3",
+    "args": [
+      "{root}/scripts/install-fibo-20-edit-turbo.py"
+    ]
+  },
+  "dependencies": [
+    "env-workflow"
+  ],
+  "environment": [
+    "SCAN_IMAGE_MODELS_DIR",
+    "SCAN_REVIEW_LLAMA_SERVER"
+  ],
+  "artifactDirectories": [
+    {
+      "path": "{root}/data/models/image",
+      "rootEnv": "SCAN_IMAGE_MODELS_DIR",
+      "subdirectory": "fibo-2.0-edit-turbo"
+    }
+  ]
+}

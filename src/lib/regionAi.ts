@@ -1,6 +1,7 @@
 import { decisionThreshold, DECIDER_MIN_PROBABILITY, DECIDER_MIN_MARGIN } from './decider';
 import { DEFAULT_CHAT_MODEL_ID } from './modelDefaults';
 import type { TaskEngine } from "./aiTasks";
+import type { OcrLang } from "./types";
 import { selectProvidersForOperation, singleAvailableEngineFor, type LiveProviderEngine, type ProviderOperation, type ProviderSelectionOption } from "./providerCatalog";
 import {
   DEFAULT_TRANSCRIPTION_MODEL_IDS,
@@ -25,6 +26,8 @@ export type RegionAiSettings = {
   /** Saved Revise English council. Empty means Translation plus Proofreading. */
   reviseModels: TaskEngine[];
   transcriptionModels: string[];
+  /** A reader in the set whose spelling wins when readers agree (a series font reader). */
+  preferredTranscription?: string;
   /** Unset follows the installed default; null explicitly disables deciding. */
   transcriptionDecider?: TaskEngine | null;
   deciderMinProbability?: number;
@@ -49,6 +52,8 @@ export function regionAiSettings(
       ? raw.reviseModels.map((item) => hydrateTaskEngine(item)).slice(0, MAX_REVISE_MODELS)
       : [],
     transcriptionModels: normalizeTranscriptionModels(raw?.transcriptionModels),
+    ...(typeof raw?.preferredTranscription === "string" && raw.preferredTranscription.trim()
+      ? { preferredTranscription: raw.preferredTranscription.trim() } : {}),
     ...(raw?.transcriptionDecider !== undefined ? { transcriptionDecider: raw.transcriptionDecider === null ? null : hydrateTaskEngine(raw.transcriptionDecider) } : {}),
     ...(raw?.deciderMinProbability !== undefined ? { deciderMinProbability: decisionThreshold(raw.deciderMinProbability, DECIDER_MIN_PROBABILITY) } : {}),
     ...(raw?.deciderMinMargin !== undefined ? { deciderMinMargin: decisionThreshold(raw.deciderMinMargin, DECIDER_MIN_MARGIN) } : {}),
@@ -265,6 +270,23 @@ export const REGION_AI_FIELD_OPERATIONS = {
 export type RegionAiField = keyof typeof REGION_AI_FIELD_OPERATIONS;
 
 /** Models whose Jobs-panel test passed for this field. A saved miss stays visible but unavailable. */
+const LANGUAGE_NAMES: Record<OcrLang, string> = { japanese: "Japanese", korean: "Korean" };
+
+/**
+ * Translation choices for a chapter's source language: a specialist built for other
+ * languages stays listed, unavailable, with the languages it does translate. General
+ * models translate any language.
+ */
+export function forSourceLanguage(options: ProviderSelectionOption[], lang?: OcrLang | null): ProviderSelectionOption[] {
+  if (!lang) return options;
+  return options.map((option) => {
+    const specialist = translationModel(option.id);
+    if (!specialist || specialist.languages.includes(lang)) return option;
+    const only = specialist.languages.map((item) => LANGUAGE_NAMES[item]).join(" and ");
+    return { ...option, available: false, reason: `Translates ${only} only; this series is ${LANGUAGE_NAMES[lang]}.` };
+  });
+}
+
 export function enginesForRegionAiField(
   field: RegionAiField,
   engines: readonly LiveProviderEngine[],

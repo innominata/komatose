@@ -1,3 +1,8 @@
+import { localizeRegionCrops } from './localizeCrops';
+import { fontReaderHints, fontReaderPrompt } from './fontReaderHints';
+import type { SessionUser } from './auth';
+import { chapterName, localizeConversation, localizeReply, localizePrompt, resolveLocalizeChat } from './localizeRaw';
+import { lockConversation } from './chatService';
 import sharp from 'sharp';
 import type { Episode, OcrLang, Series } from '../types';
 import type { TaskEngine } from '../aiTasks';
@@ -137,12 +142,15 @@ async function storeJpegs(buffers: Buffer[]) {
     storeAsset(await sharp(bytes).jpeg({ quality: 95, chromaSubsampling: '4:4:4' }).toBuffer())));
 }
 
-function beginJob(episodeId: string, payload: Record<string, unknown>) {
-  const id = createJob(episodeId, 'page-proofread', payload);
-  const abort = new AbortController();
-  const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(15 * 60_000)]);
-  active.set(id, abort);
-  return { id, abort, signal };
+function beginJob(episodeId: string, payload: Record<string, unknown>, conversationId?: string) {
+  const releaseChat = conversationId ? lockConversation(conversationId) : undefined;
+  try {
+    const id = createJob(episodeId, 'page-proofread', payload);
+    const abort = new AbortController();
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(15 * 60_000)]);
+    active.set(id, abort);
+    return { id, abort, signal, releaseChat };
+  } catch (error) { releaseChat?.(); throw error; }
 }
 
 async function runServiceProofread(opts: {
@@ -164,10 +172,11 @@ async function runServiceProofread(opts: {
 }
 
 export function runPageProofread(opts: { series: Series; episode: Episode; imageId: string;
-  model?: TaskEngine; snapshot?: PageProofreadSnapshot; mode?: 'raw' | 'critique' }) {
-  const model = validateModel(opts.model ?? regionAiSettings(preferences(opts.episode.id, opts.series.id).regionAi).proofread);
-  const mode = opts.mode === 'raw' ? 'raw' : 'critique';
-  if (mode === 'raw' && !serviceProofreader(model.engine)) {
+  model?: TaskEngine; snapshot?: PageProofreadSnapshot; mode?: 'raw' | 'critique'; localizeUser?: SessionUser }) {
+  const localization = opts.localizeUser ? localizeConversation(opts.localizeUser, opts.series) : undefined;
+  const model = localization ? { engine: localization.row.id, model: localization.row.slug } : validateModel(opts.model ?? regionAiSettings(preferences(opts.episode.id, opts.series.id).regionAi).proofread);
+  const mode = opts.localizeUser || opts.mode === 'raw' ? 'raw' : 'critique';
+  if (mode === 'raw' && !localization && !serviceProofreader(model.engine)) {
     const row = resolveLiveAssistant(model.engine, model.model).row;
     if (!rowHasOperation(row, 'vision') || !rowHasOperation(row, 'proofreadEnglish'))
       throw new WorkflowError('Proofread Raw needs a vision model that can proofread English.');
@@ -175,20 +184,49 @@ export function runPageProofread(opts: { series: Series; episode: Episode; image
   if (!opts.imageId) throw new WorkflowError('Select a page');
   if (runningProofread(opts.episode.id, opts.imageId))
     throw new WorkflowError('This page is already being proofread. Open its job to view progress.', 409);
-  const { id, abort, signal } = beginJob(opts.episode.id, { imageId: opts.imageId, ...model, mode });
+  const { id, abort, signal, releaseChat } = beginJob(opts.episode.id, { imageId: opts.imageId, ...model, mode,
+    ...(localization ? { method: 'localize', conversationId: localization.conversation.id } : {}) }, localization?.conversation.id);
   updateJob(id, 'running', { message: mode === 'raw' ? 'Capturing raw image…' : 'Capturing raw and typeset images…' });
   const completion = runWithJob({ jobId: id, imageId: opts.imageId, step: 'page-proofread', ...model }, async () => {
     try {
       let snapshot = opts.snapshot;
+      let localizationRegions: Awaited<ReturnType<typeof listLines>> | undefined;
+      let fontReaderText = '';
       if (!snapshot) {
         const capture = await capturePageImages(opts.series, opts.episode, opts.imageId, mode !== 'raw');
         signal.throwIfAborted();
+        if (localization) localizationRegions = capture.page.regions.map(r => r.line);
         const [raw, typeset] = await Promise.all([storeAsset(capture.raw), capture.typeset ? storeAsset(capture.typeset) : undefined]);
         snapshot = { raw, typeset, capturedAt: capture.capturedAt, imageId: opts.imageId,
           script:capture.page.regions.filter(r=>r.line.sourceState!=='ignored'&&r.data.renderEnabled!==false).map(r=>({id:r.line.id,source:r.line.source||'',english:r.line.body})),
           pageLabel: `Page ${capture.page.image.pageNumber ?? capture.page.image.sortOrder + 1}` };
       }
-      const images = await jpegBuffers(mode === 'raw' ? [snapshot.raw] : [snapshot.raw, snapshot.typeset!], opts.imageId);
+      const images: Buffer[] = await jpegBuffers(mode === 'raw' ? [snapshot.raw] : [snapshot.raw, snapshot.typeset!], opts.imageId);
+      if (localization) {
+        const regions = localizationRegions ?? (await listLines(opts.episode.id)).filter(line => line.imageId === opts.imageId);
+        const previous = listJobs(opts.episode.id).filter(job => job.payload.imageId === opts.imageId &&
+          !(job.progress?.pageGeometry as { stale?: boolean } | undefined)?.stale)
+          .map(job => job.progress?.snapshot as PageProofreadSnapshot | undefined)
+          .filter((saved): saved is PageProofreadSnapshot => !!saved);
+        const crops = await localizeRegionCrops(await readAsset(snapshot.raw), regions, signal, pageCensors(opts.imageId),
+          (done, total) => updateJob(id, 'running', { message: `Loading or upscaling region crops ${done}/${total}…` }),
+          undefined, { episodeId: opts.episode.id, imageId: opts.imageId, previous });
+        snapshot = { ...snapshot, regionCrops: await Promise.all(crops.map(async crop => ({ lineId: crop.lineId, key: crop.key, hash: crop.hash ?? await storeAsset(crop.image) }))) };
+        images.push(...crops.map(crop => crop.image));
+        // The series' font reader reads the same censored page, and its text goes with the close-ups.
+        const cropLineIds = crops.map(crop => crop.lineId);
+        if (crops.length) {
+          updateJob(id, 'running', { message: 'Reading regions with the series font reader…' });
+          const hints = await fontReaderHints({ seriesId: opts.series.id, episodeId: opts.episode.id,
+            raw: await applyCensors(await readAsset(snapshot.raw), pageCensors(opts.imageId)),
+            regions: regions.filter(region => cropLineIds.includes(region.id)),
+            lang: preferences(opts.episode.id, opts.series.id).lang, signal });
+          if (hints) {
+            fontReaderText = fontReaderPrompt(hints, cropLineIds, `${chapterName(opts.episode.title)}, ${snapshot.pageLabel}`);
+            snapshot = { ...snapshot, fontReader: hints };
+          }
+        }
+      }
       const director = directorContext();
       signal.throwIfAborted();
       const site = serviceProofreader(model.engine);
@@ -213,9 +251,13 @@ export function runPageProofread(opts: { series: Series; episode: Episode; image
           ? `Sending updated typeset as a ${proofreaderLabel(site)} follow-up…`
           : `Waiting on ${proofreaderLabel(site)}…`
         : mode === 'raw' ? 'Proofreader is reading the raw image…' : 'Proofreader is comparing both images…' });
-      // Raw reading includes region IDs so the answer can be applied directly.
+      // Standard raw reading includes region numbers; localization uses the continuing chat.
       // Rendered critique keeps the proofreading service's usual image workflow.
-      const result = (site
+      const result = (localization
+        ? await localizeReply(opts.localizeUser!, localization.conversation.id,
+            [localizePrompt(preferences(opts.episode.id, opts.series.id).lang, opts.episode.title, snapshot.pageLabel, localization.conversation.id), fontReaderText].filter(Boolean).join('\n\n'),
+            await Promise.all(images.map(async (image, i) => ({ id: await storeAsset(image), mime: i === 0 ? 'image/jpeg' : 'image/png' }))), signal)
+        : site
         ? await runServiceProofread({
             proofreader: site,
             images: followUp ? [images[1]] : images,
@@ -230,14 +272,14 @@ export function runPageProofread(opts: { series: Series; episode: Episode; image
             await pageProofreadApiPrompt(opts.series.id, opts.episode.id, opts.imageId, snapshot.pageLabel, mode), images, signal, PAGE_PROOFREAD_SCHEMA)
       ) as { critique?: unknown };
       signal.throwIfAborted();
-      const critique = unwrapProofreadCritique(String(result?.critique || ''));
+      const critique = localization ? String(result?.critique || '') : unwrapProofreadCritique(String(result?.critique || ''));
       if (!critique) throw new WorkflowError('The proofreader returned no critique. Retry from Jobs.');
       if (site && mode === 'critique') rememberProofread(site, opts.imageId, conversation);
       updateJob(id, 'completed', { critique, message: 'Critique saved · open it again from Jobs' });
     } catch (error) {
       updateJob(id, abort.signal.aborted ? 'cancelled' : 'failed', { message: abort.signal.aborted ? 'Cancelled' : 'Proofreading failed' },
         error instanceof Error ? error.message : String(error));
-    } finally { active.delete(id); }
+    } finally { active.delete(id); releaseChat?.(); }
   });
   return { jobId: id, completion };
 }
@@ -251,8 +293,8 @@ export async function chapterRawProofreadPages(episodeId: string): Promise<strin
   return (await chapterRawProofreadPlan(episodeId)).pending;
 }
 
-export async function chapterRawProofreadPlan(episodeId: string): Promise<{ pending: string[]; proofread: string[] }> {
-  const unfinished = await unfinishedReviewPages(episodeId);
+export async function chapterRawProofreadPlan(episodeId: string, localize = false): Promise<{ pending: string[]; proofread: string[] }> {
+  const unfinished = localize ? (await listImages(episodeId)).map(image => image.id) : await unfinishedReviewPages(episodeId);
   const jobs = listJobs(episodeId);
   // Like the Director, a page with a current Proofread Raw reply is not read again.
   const proofread = unfinished.filter(id => currentRawProofread(jobs, id));
@@ -275,17 +317,19 @@ async function unfinishedReviewPages(episodeId: string): Promise<string[]> {
 }
 
 export async function startChapterRawProofread(opts: { series: Series; episode: Episode; model?: TaskEngine;
-  imageIds?: string[]; completedIds?: string[] }) {
-  const plan = await chapterRawProofreadPlan(opts.episode.id);
+  imageIds?: string[]; completedIds?: string[]; localizeUser?: SessionUser }) {
+  const localization = opts.localizeUser ? localizeConversation(opts.localizeUser, opts.series) : undefined;
+  const plan = await chapterRawProofreadPlan(opts.episode.id, !!localization);
   const requested = opts.imageIds ? new Set(opts.imageIds) : null;
   const completed = new Set(opts.completedIds ?? []);
   const imageIds = plan.pending.filter(id => (!requested || requested.has(id)) && !completed.has(id));
   const skipped = plan.proofread.filter(id => !requested || requested.has(id)).length;
+  if (!imageIds.length && localization) throw new WorkflowError(skipped ? 'Every chapter page already has a raw reply. Open a page to localize it again.' : 'No chapter pages to localize.', 400);
   if (!imageIds.length) throw new WorkflowError(skipped
     ? `All ${skipped} unfinished Review page${skipped === 1 ? ' already has' : 's already have'} a raw proofreading reply. Open a page's Replies tab, or proofread one page again from its Review toolbar.`
     : 'No unfinished Review pages with regions to proofread.', 400);
-  const model = validateModel(opts.model ?? regionAiSettings(preferences(opts.episode.id, opts.series.id).regionAi).proofread);
-  if (!serviceProofreader(model.engine)) {
+  const model = localization ? { engine: localization.row.id, model: localization.row.slug } : validateModel(opts.model ?? regionAiSettings(preferences(opts.episode.id, opts.series.id).regionAi).proofread);
+  if (!localization && !serviceProofreader(model.engine)) {
     const row = resolveLiveAssistant(model.engine, model.model).row;
     if (!rowHasOperation(row, 'vision') || !rowHasOperation(row, 'proofreadEnglish'))
       throw new WorkflowError('Proofread Raw needs a vision model that can proofread English.');
@@ -293,7 +337,7 @@ export async function startChapterRawProofread(opts: { series: Series; episode: 
   if (listJobs(opts.episode.id).some(job => job.kind === 'page-proofread-batch' &&
     ['running', 'queued', 'cancelling'].includes(job.state)))
     throw new WorkflowError('A chapter Raw proofreading batch is already running.', 409);
-  const jobId = createJob(opts.episode.id, 'page-proofread-batch', { imageIds, ...model, mode: 'raw' });
+  const jobId = createJob(opts.episode.id, 'page-proofread-batch', { imageIds, ...model, mode: 'raw', ...(localization ? { method: 'localize', conversationId: localization.conversation.id } : {}) });
   const batch = { abort: new AbortController(), childId: undefined as string | undefined };
   activeBatches.set(jobId, batch);
   for (const imageId of imageIds) pageResult(jobId, imageId, 'queued');
@@ -308,7 +352,7 @@ export async function startChapterRawProofread(opts: { series: Series; episode: 
         pageResult(jobId, imageId, 'running');
         updateJob(jobId, 'running', { completed: done, total: imageIds.length,
           message: `Waiting for page ${done + 1} of ${imageIds.length}…` });
-        const child = runPageProofread({ series: opts.series, episode: opts.episode, imageId, model, mode: 'raw' });
+        const child = runPageProofread({ series: opts.series, episode: opts.episode, imageId, model, mode: 'raw', localizeUser: opts.localizeUser });
         batch.childId = child.jobId;
         await child.completion;
         batch.childId = undefined;
@@ -345,6 +389,7 @@ export function startPageProofreadFollowUp(opts: {
   series: Series;
   episode: Episode;
   parentJobId: string;
+  user?: SessionUser;
   includeParentContext?: boolean;
   prompt: string;
   images?: Buffer[];
@@ -358,14 +403,16 @@ export function startPageProofreadFollowUp(opts: {
   if (!prompt && !pasted.length) throw new WorkflowError('Enter a follow-up or paste an image.');
   if (runningProofread(opts.episode.id, imageId))
     throw new WorkflowError('This page is already being proofread. Open its job to view progress.', 409);
-  const model = validateModel({
-    engine: String(parent.payload?.engine || ''),
-    model: String(parent.payload?.model || ''),
-  });
+  const conversationId = parent.payload?.method === 'localize' ? String(parent.payload.conversationId || '') : '';
+  if (conversationId && !opts.user) throw new WorkflowError('Sign in to continue this localization chat.', 403);
+  const savedModel = { engine: String(parent.payload?.engine || ''), model: String(parent.payload?.model || '') };
+  const localization = conversationId ? resolveLocalizeChat(opts.user!, conversationId) : undefined;
+  const model = localization ? { engine: localization.row.id, model: localization.row.slug } : validateModel(savedModel);
   const parentSnapshot = parent.progress?.snapshot as PageProofreadSnapshot | undefined;
-  const { id, abort, signal } = beginJob(opts.episode.id, {
+  const { id, abort, signal, releaseChat } = beginJob(opts.episode.id, {
     imageId, ...model, mode:parent.payload.mode==='raw'?'raw':'critique', followUpOf: opts.parentJobId, prompt,
-  });
+    ...(conversationId ? { method: 'localize', conversationId } : {}),
+  }, conversationId || undefined);
   updateJob(id, 'running', { prompt, message: 'Sending follow-up…' });
   void runWithJob({ jobId: id, imageId, step: 'page-proofread-followup', ...model }, async () => {
     try {
@@ -391,7 +438,10 @@ export function startPageProofreadFollowUp(opts: {
       updateJob(id, 'running', { message: site
         ? `Waiting on ${proofreaderLabel(site)}…`
         : 'Proofreader is answering the follow-up…' });
-      const result = (site
+      const result = (conversationId
+        ? await localizeReply(opts.user!, conversationId, prompt || '(see attached images)',
+            followUpHashes.map(id => ({ id, mime: 'image/jpeg' })), signal)
+        : site
         ? await runServiceProofread({
             proofreader: site,
             images: serviceImages,
@@ -419,13 +469,13 @@ export function startPageProofreadFollowUp(opts: {
           )
       ) as { critique?: unknown };
       signal.throwIfAborted();
-      const critique = unwrapProofreadCritique(String(result?.critique || ''));
+      const critique = conversationId ? String(result?.critique || '') : unwrapProofreadCritique(String(result?.critique || ''));
       if (!critique) throw new WorkflowError('The proofreader returned no critique. Retry from Jobs.');
       updateJob(id, 'completed', { critique, prompt, message: 'Follow-up saved · open it again from Jobs' });
     } catch (error) {
       updateJob(id, abort.signal.aborted ? 'cancelled' : 'failed', { message: abort.signal.aborted ? 'Cancelled' : 'Follow-up failed' },
         error instanceof Error ? error.message : String(error));
-    } finally { active.delete(id); }
+    } finally { active.delete(id); releaseChat?.(); }
   });
   return { jobId: id };
 }

@@ -8,11 +8,93 @@
     model:{engine:string;model:string};policy?:string;created_at:number};
   type Page = {id:string;pageNumber:number|null;clean:boolean;state:string;stage:string|null;findings:DirectorFinding[];detail:string;runId:string|null;
     raw?:string|null;width?:number;height?:number};
-  type Shape = {box:number[];tone:'added'|'before'|'rejected'};
+  type Shape = {box:number[];tone:'added'|'before'|'rejected'|'existing'};
+  const ok=(box:unknown):box is number[]=>Array.isArray(box)&&box.length===4&&box.every(v=>typeof v==='number');
+  /** The regions a coverage request showed the model: id and box. */
+  function coverageExisting(event:Event|undefined):{id:string;box:number[]}[] {
+    const tile=coverageTile(event);
+    try {
+      const existing=JSON.parse(event?.detail?.input?.prompt??'{}')?.data?.existing;
+      return Array.isArray(existing)?existing.filter((r:any)=>ok(r?.box)).map((r:any)=>({...r,box:onPage(r.box,tile)})):[];
+    } catch { return []; }
+  }
+  /** The strip of the page a coverage request showed, as fractions of the page height. */
+  function coverageTile(event:Event|undefined):{top:number;height:number}|undefined {
+    const logged=event?.detail?.tile;
+    if(typeof logged?.top==='number'&&typeof logged?.height==='number') return logged;
+    // Older runs sent the strip to the model with the rest of the request.
+    try {
+      const tile=JSON.parse(event?.detail?.input?.prompt??'{}')?.data?.tile;
+      return typeof tile?.top==='number'&&typeof tile?.height==='number'?tile:undefined;
+    } catch { return undefined; }
+  }
+  /** A box given as fractions of a strip, as fractions of the page. */
+  const onPage=(box:number[],tile?:{top:number;height:number})=>tile?[box[0],tile.top+box[1]*tile.height,box[2],box[3]*tile.height]:box;
+  /** The request a model response answers: the latest one before it for the same purpose and page. */
+  function requestFor(event:Event) {
+    let found:Event|undefined;
+    for (const e of events) if (e.kind==='automation:request'&&e.id<event.id&&e.run_id===event.run_id&&e.image_id===event.image_id&&e.detail?.purpose===event.detail?.purpose&&(!found||e.id>found.id)) found=e;
+    return found;
+  }
+  /** Coverage inspection: the regions sent, and what the model proposed or moved. */
+  function coverageShapes(event:Event):Shape[] {
+    if(event.detail?.purpose!=='inspect-region-coverage') return [];
+    if(event.kind==='automation:request') return coverageExisting(event).map(r=>({box:r.box,tone:'existing'}));
+    if(event.kind!=='automation:response') return [];
+    const out=event.detail?.output??{};
+    const edits=Array.isArray(out.edits)?out.edits:[];
+    const edited=new Set(edits.map((e:any)=>e?.lineId));
+    const request=requestFor(event),tile=coverageTile(request);
+    const existing=coverageExisting(request);
+    const shapes:Shape[]=existing.map(r=>({box:r.box,tone:edited.has(r.id)?'before':'existing'}));
+    for (const e of edits) { const box=[e?.x,e?.y,e?.w,e?.h]; if(ok(box)) shapes.push({box:onPage(box,tile),tone:'added'}); }
+    for (const r of Array.isArray(out.regions)?out.regions:[]) { const box=[r?.x,r?.y,r?.w,r?.h]; if(ok(box)) shapes.push({box:onPage(box,tile),tone:'added'}); }
+    return shapes;
+  }
+  /** Images a request event sent. */
+  function inputImages(event:Event|undefined):string[] {
+    const images=event?.detail?.input?.images;
+    return Array.isArray(images)?images.map((item:any)=>item?.imageAsset).filter((hash:unknown):hash is string=>typeof hash==='string'):[];
+  }
+  /** The regions an event is about. */
+  function eventRegionIds(event:Event):string[] {
+    const d=event.detail??{};
+    return [d.lineId,...(Array.isArray(d.lineIds)?d.lineIds:[]),...(Array.isArray(d.regionIds)?d.regionIds:[]),...(Array.isArray(d.removed)?d.removed:[])]
+      .filter((id:unknown):id is string=>typeof id==='string'&&!!id);
+  }
+  /**
+   * What the model was looking at when it gave an answer or decided about a region: the
+   * images of the answered request, or of the latest request that sent the region.
+   */
+  function shownImages(event:Event):string[] {
+    if(event.kind==='automation:request'||event.detail?.input?.images) return [];
+    if(event.kind==='automation:response') return inputImages(requestFor(event));
+    if(event.kind==='proofreader:response') {
+      let found:Event|undefined;
+      for (const e of events) if(e.kind==='proofreader:images'&&e.id<event.id&&e.run_id===event.run_id&&e.image_id===event.image_id&&(!found||e.id>found.id)) found=e;
+      return Array.isArray(found?.detail?.sent)?found.detail.sent:[];
+    }
+    // The text detector reads the page itself: no model image was behind these.
+    if(DETECTOR_KINDS.has(event.kind)) return [];
+    const ids=eventRegionIds(event);
+    if(!ids.length) return [];
+    let found:Event|undefined;
+    for (const e of events) if(e.kind==='automation:request'&&e.id<event.id&&e.run_id===event.run_id&&e.image_id===event.image_id&&inputImages(e).length
+      &&ids.some(id=>(Array.isArray(e.detail?.lineIds)&&e.detail.lineIds.includes(id))||e.detail?.lineId===id||String(e.detail?.input?.prompt??'').includes(id))
+      &&(!found||e.id>found.id)) found=e;
+    return inputImages(found);
+  }
+  /** Log items about the text detector's own work; it is not shown a model image. */
+  const DETECTOR_KINDS=new Set(['region:detect','region:detected']);
+  /** Answer fields open by default: reading the answer is why the item is opened. */
+  const ANSWER_FIELDS=new Set(['output','response','critique']);
   /** Region boxes an event records, for drawing over the raw page. */
   function previewShapes(event:Event):Shape[] {
     const d=event.detail??{};
-    const ok=(box:unknown):box is number[]=>Array.isArray(box)&&box.length===4&&box.every(v=>typeof v==='number');
+    const coverage=coverageShapes(event);
+    if(coverage.length) return coverage;
+    // Where the text detector looked, drawn on the page.
+    if(event.kind==='region:detect'&&ok(d.box)) return [{box:d.box,tone:'existing'}];
     if(event.kind==='region:relocated'&&ok(d.from)&&ok(d.to)) return [{box:d.from,tone:'before'},{box:d.to,tone:'added'}];
     if(['region:created','region:extended','region:relocated'].includes(event.kind)&&ok(d.box)) return [{box:d.box,tone:'added'}];
     if(['region:rejected','region:removed'].includes(event.kind)&&ok(d.box)) return [{box:d.box,tone:'rejected'}];
@@ -48,7 +130,8 @@
   $effect(()=>{ try { localStorage.setItem(TASKS_KEY,JSON.stringify(tasks)); } catch { /* Per-browser convenience only. */ } });
   const presets:{label:string;tasks:DirectorTask[]}[]=[
     {label:'Saved proofreads → typeset',tasks:[...SAVED_DIRECTOR_TASKS]},
-    {label:'All (includes paid)',tasks:[...ALL_DIRECTOR_TASKS]},
+    {label:'All (includes paid)',tasks:ALL_DIRECTOR_TASKS.filter(task=>task!=='localize-raw')},
+    {label:'Localize → typeset',tasks:['prepare','regions','localize-raw','classify','proofread-raw','typeset']},
     {label:'Text',tasks:['prepare','regions','classify','proofread-raw']},
     {label:'Clean',tasks:['clean-bubbles','clean-hard','clean-sfx']},
     {label:'Finish + paid proofread',tasks:['typeset','proof']},
@@ -56,13 +139,22 @@
   ];
   const samePreset=(preset:typeof presets[number])=>preset.tasks.length===tasks.length&&preset.tasks.every(task=>tasks.includes(task));
   function toggleTask(task:DirectorTask,on:boolean) {
-    tasks=ALL_DIRECTOR_TASKS.filter(item=>item===task?on:tasks.includes(item));
+    tasks=ALL_DIRECTOR_TASKS.filter(item=>item===task?on:
+      on && ((task==='localize-raw' && item==='request-raw') || (task==='request-raw' && item==='localize-raw')) ? false : tasks.includes(item));
   }
   function runTasks(item:Run|undefined):DirectorTask[] {
     try { const saved=JSON.parse(item?.policy||'{}').tasks; return Array.isArray(saved)?saved:[...ALL_DIRECTOR_TASKS]; }
     catch { return [...ALL_DIRECTOR_TASKS]; }
   }
   const run=$derived(runs.find(item=>item.id===selectedRun));
+  /** The chapter's running Director run, whichever run is shown: Pause and Stop act on it. */
+  const activeRun=$derived(runs.find(item=>['running','pausing','stopping'].includes(item.state)));
+  // A run that starts (here, in another tab or on resume) is the one to watch.
+  let followed='';
+  $effect(()=>{
+    const id=activeRun?.id;
+    if(id && id!==followed) { followed=id; if(selectedRun!==id) { selectedRun=id; void refresh(); } }
+  });
   const page=$derived(pages.find(item=>item.id===pageId));
   let selectedPageId=$state<string|null>(null),selectedEventId=$state<number|null>(null);
   const logPage=$derived(pages.find(item=>item.id===(selectedPageId??pageId))??pages[0]);
@@ -82,7 +174,7 @@
   const canStart=$derived(canEdit && !busy && !working && !locked && eligible && !!selectedModel && tasks.length>0);
   const auditEvents=$derived(events.filter(event=> event.run_id===selectedRun && event.image_id===logPage?.id &&
     ['run','page','request','critique:reused','proofreader:question','proofreader:images','critique','director:request',
-      'transcription:attempt','transcription:fallback','text:correlate','translation:review','stage','stage:error','stage:reused','stage:skipped','clean:fallback','clean:retry','clean:request','clean:result','clean:damage','clean:second-opinion','clean:residue','clean:waiting','repair:stalled','finding:unconfirmed','lettering:changed','region:created','region:rendering','region:excluded','region:removed','region:extended','region:relocated','region:read','type:changed','type:created','findings','retry','automation:error','automation:request','automation:response','automation:fallback','clean:over-artwork','clean:outside-regions','region:rejected','director:stalled','ocr:error','memory:warning','director:response','edit','typeset:result','page:empty','undo','model:error','director:correction','region:detect','region:detected','region:lettering-check','region:non-text','region:move-refused','region:punctuation','edit:held','region:reference-type','memory:learning'].includes(event.kind)
+      'transcription:attempt','transcription:fallback','text:correlate','translation:review','stage','stage:error','stage:reused','stage:skipped','stage:conflict','clean:deferred','clean:fallback','clean:retry','clean:request','clean:result','clean:damage','clean:second-opinion','clean:residue','clean:waiting','repair:stalled','finding:unconfirmed','lettering:changed','region:created','region:rendering','region:excluded','region:removed','region:extended','region:relocated','region:read','type:changed','type:created','findings','retry','automation:error','automation:request','automation:response','automation:fallback','clean:over-artwork','clean:outside-regions','region:rejected','director:stalled','ocr:error','memory:warning','director:response','edit','typeset:result','page:empty','undo','model:error','director:correction','region:detect','region:detected','region:lettering-check','region:non-text','region:move-refused','region:punctuation','edit:held','region:reference-type','memory:learning'].includes(event.kind)
     && (event.kind!=='run' || event.detail?.state!=='running' || event.detail?.message==='Starting Director')));
 
   const selectedEvent=$derived(auditEvents.find(event=>event.id===selectedEventId)??auditEvents.at(-1));
@@ -111,7 +203,9 @@
   }
   const STAGE_NAMES:Record<string,string>={prepare:'Prepare',read:'Region geometry',classify:'Region types',translate:'Apply saved text','raw-proofread':'Reuse or request raw proofread',transcribe:'Transcription',proofread:'Proofreading','proofread-raw':'Apply raw proofread',
     clean:'Cleaning','clean-bubbles':'Bubble cleaning','clean-hard':'Hard bubble cleaning','clean-sfx':'SFX cleaning',typeset:'Typesetting',proof:'Final proof',check:'Checks'};
-  const stageName=(stage:unknown)=>STAGE_NAMES[String(stage)]??String(stage??'Stage').replace(/[-_]/g,' ').replace(/^./,c=>c.toUpperCase());
+  const oneStage=(stage:string)=>STAGE_NAMES[stage]??stage.replace(/[-_]/g,' ').replace(/^./,c=>c.toUpperCase());
+  // A page's text and cleaning lanes run at once: its stage reads "translate+clean".
+  const stageName=(stage:unknown)=>String(stage??'Stage').split('+').map(oneStage).join(' and ');
   const PURPOSES:Record<string,string>={'inspect-cleaning':'Cleaning check','inspect-existing':'Page cleaning check'};
   const purpose=(value:unknown)=>PURPOSES[String(value)]??String(value??'Model').replace(/[-_]/g,' ').replace(/^./,c=>c.toUpperCase());
   // Replace region ids inside free text with their numbers.
@@ -130,7 +224,7 @@
     if (['clean:result','clean:second-opinion','region:reference-type','stage:reused','critique:reused','region:created','region:extended','region:non-text'].includes(k)) return 'good';
     if (k==='region:detect'||k==='region:detected') return 'muted';
     if (k==='region:move-refused'||(k==='region:lettering-check'&&!d.hasLettering)) return 'warn';
-    if (['edit:held','clean:fallback','clean:retry','automation:fallback','memory:warning','finding:unconfirmed','retry','findings','transcription:fallback','translation:review','region:excluded','region:removed','stage:skipped'].includes(k)) return 'warn';
+    if (['stage:conflict','edit:held','clean:fallback','clean:retry','automation:fallback','memory:warning','finding:unconfirmed','retry','findings','transcription:fallback','translation:review','region:excluded','region:removed','stage:skipped'].includes(k)) return 'warn';
     if (['automation:request','director:request','proofreader:images','proofreader:question','request','transcription:attempt','clean:request'].includes(k)) return 'muted';
     return 'info';
   }
@@ -146,6 +240,8 @@
     if(event.kind==='stage') return `${stageName(detail.stage)} started${detail.attempt>1?` (attempt ${detail.attempt})`:''}`;
     if(event.kind==='stage:reused') return `${stageName(detail.stage)} already verified, reused`;
     if(event.kind==='stage:error') return `${stageName(detail.stage)} failed: ${tidy(detail.error)}`;
+    if(event.kind==='clean:deferred') return `Cleaning waits for text work on ${detail.regionIds?.length ?? 0} region${detail.regionIds?.length===1?'':'s'}`;
+    if(event.kind==='stage:conflict') return `${stageName(detail.stage)} restarted: the page changed in the other lane (${tidy(detail.error)})`;
     if(event.kind==='stage:skipped') return `${stageName(detail.stage)} skipped: ${tidy(detail.reason)}`;
     if(event.kind==='clean:request') return detail.scope==='touch-up' ? `${tidy(detail.reason)} in ${regions(detail.regionIds)} with LaMa` : `Cleaning ${regions(detail.regionIds)} with ${detail.method}`;
     if(event.kind==='clean:result') return detail.regionIds?.length ? `Cleaned ${regions(detail.regionIds)} (${detail.method})${detail.remainingRegionIds?.length?`, ${detail.remainingRegionIds.length} still to do`:''}` : `Cleaned artwork verified (${detail.method})`;
@@ -281,7 +377,7 @@
     const {lines,docs}=changedParts(detail);
     return [...new Set([...lines.map(l=>l.id),...docs.filter(d=>String(d.id).startsWith('region:')).map(d=>String(d.id).slice(7))])];
   }
-  function logFields(detail:unknown,kind=''):{label:string;value:unknown}[] {
+  function logFields(detail:unknown,kind=''):{key?:string;label:string;value:unknown}[] {
     if (kind==='change' && detail && typeof detail==='object') {
       const {lines,docs}=changedParts(detail);
       return [
@@ -292,7 +388,7 @@
     }
     if (detail && typeof detail==='object' && !Array.isArray(detail))
       return Object.entries(detail).filter(([label])=>!HIDDEN_FIELDS.has(label) && !(kind==='clean:request' && CLEAN_IMAGE_FIELDS.has(label)))
-        .map(([label,value])=>({label:label.replace(/([a-z])([A-Z])/g,'$1 $2').replace(/^./,c=>c.toUpperCase()),value}));
+        .map(([label,value])=>({key:label,label:label.replace(/([a-z])([A-Z])/g,'$1 $2').replace(/^./,c=>c.toUpperCase()),value}));
     return [{label:'Detail',value:detail}];
   }
   function logView(value:unknown):{text:string;json:boolean} {
@@ -302,8 +398,10 @@
       : {text:expanded==null?'':String(expanded),json:false};
   }
 
-  async function refresh() {
-    if(loading) return;
+  /** A refresh asked for while one is loading runs after it: dropping it lost a just-started run. */
+  let refreshAgain=false;
+  async function refresh():Promise<void> {
+    if(loading) { refreshAgain=true; return; }
     loading=true;
     const requestedRun=selectedRun;
     try {
@@ -316,19 +414,26 @@
       if (!selectedRun && runs.length) selectedRun=runs[0].id;
       if (!models.some(m=>m.id===selectedModel)) selectedModel=models[0]?.id||'';
       if(requestedRun!==selectedRun && requestedRun) return;
+      const activeRun = selectedRun;
       const all:Event[]=after?[...events,...data.events]:[...data.events];
-      loadedRun=selectedRun;
+      loadedRun=activeRun;
       let last=all.at(-1)?.id||0;
       while (data.events.length===500 && all.length && all.length%500===0) {
-        const more=await fetch(`${apiBase}/director?runId=${encodeURIComponent(selectedRun)}&after=${last}`,{cache:'no-store'});
+        const more=await fetch(`${apiBase}/director?runId=${encodeURIComponent(activeRun)}&after=${last}`,{cache:'no-store'});
+        if (activeRun !== selectedRun) return;
         if (!more.ok) break;
         const batch=(await more.json()).events as Event[];
+        if (activeRun !== selectedRun) return;
         all.push(...batch); if (batch.length<500) break;
         last=all.at(-1)?.id||last;
       }
+      if (activeRun !== selectedRun) return;
       events=all;
       error='';
-    } catch(e) { error=e instanceof Error?e.message:String(e); } finally {loading=false;}
+    } catch(e) { error=e instanceof Error?e.message:String(e); } finally {
+      loading=false;
+      if(refreshAgain) { refreshAgain=false; void refresh(); }
+    }
   }
   async function act(body:Record<string,unknown>) {
     working=true; error='';
@@ -376,7 +481,8 @@
     const timer=setInterval(()=>{
       const pageChanged=pageId!==shownPageId;
       shownPageId=pageId;
-      if(open||locked||pageChanged) void refresh();
+      const active=!!activeRun;
+      if(open||locked||active||pageChanged) void refresh();
     },1500);
     return ()=>clearInterval(timer);
   });
@@ -387,8 +493,13 @@
   {@const shapes=previewShapes(event)}
   {#if page?.raw && page.width && page.height && shapes.length}
     {@const W=page.width}{@const H=page.height}
-    <div class="director-region-preview">
-      {#each [`0 0 ${W} ${H}`, closeUp(shapes,W,H)] as view, index}
+    {@const coverage=event.detail?.purpose==='inspect-region-coverage'}
+    {@const tile=coverage?coverageTile(event.kind==='automation:request'?event:requestFor(event)):undefined}
+    {#if coverage}
+      <p class="director-coverage-legend"><span class="tone-existing"></span> regions sent{#if event.kind==='automation:response'} · <span class="tone-added"></span> proposed or moved · <span class="tone-before"></span> before the move{/if}</p>
+    {/if}
+    <div class="director-region-preview" class:coverage>
+      {#each coverage ? [tile ? `0 ${tile.top*H} ${W} ${tile.height*H}` : `0 0 ${W} ${H}`] : [`0 0 ${W} ${H}`, closeUp(shapes,W,H)] as view, index}
         <figure class:closeup={index===1}>
           <svg viewBox={view} role="img" aria-label={index ? 'Close-up of the region on the raw page' : 'Region on the raw page'}>
             <image href={`${apiBase}/workflow/assets/${page.raw}`} width={W} height={H} />
@@ -396,7 +507,7 @@
               <rect class="tone-{shape.tone}" x={shape.box[0]*W} y={shape.box[1]*H} width={shape.box[2]*W} height={shape.box[3]*H} vector-effect="non-scaling-stroke" />
             {/each}
           </svg>
-          <figcaption>{index ? 'Close-up' : 'Raw page'}{shapes.some(s=>s.tone==='before') && index ? ' · grey dashes: before' : ''}</figcaption>
+          <figcaption>{index ? 'Close-up' : tile ? 'Raw page, the strip sent' : event.kind==='region:detect' ? 'Raw page · blue: where the text detector looked' : 'Raw page'}{shapes.some(s=>s.tone==='before') && index ? ' · grey dashes: before' : ''}</figcaption>
         </figure>
       {/each}
     </div>
@@ -448,9 +559,11 @@
         </div>
       </details>
       <div class="director-actions">
-        {#if run?.state==='running'}
-          <button type="button" disabled={working} onclick={()=>void act({action:'pause',runId:run.id})}><i class="bi bi-pause-fill" aria-hidden="true"></i> Pause</button>
-          <button type="button" class="danger" disabled={working} onclick={()=>void act({action:'stop',runId:run.id})}><i class="bi bi-stop-fill" aria-hidden="true"></i> Stop</button>
+        {#if activeRun?.state==='running'}
+          <button type="button" disabled={working} onclick={()=>void act({action:'pause',runId:activeRun.id})}><i class="bi bi-pause-fill" aria-hidden="true"></i> Pause</button>
+          <button type="button" class="danger" disabled={working} onclick={()=>void act({action:'stop',runId:activeRun.id})}><i class="bi bi-stop-fill" aria-hidden="true"></i> Stop</button>
+        {:else if activeRun}
+          <button type="button" disabled aria-live="polite"><i class="bi bi-hourglass-split" aria-hidden="true"></i> {activeRun.state==='stopping'?'Stopping…':'Pausing…'}</button>
         {:else if run && ['paused','interrupted','failed'].includes(run.state)}
           <button type="button" disabled={working||locked||!eligible} onclick={()=>void act({action:'resume',runId:run.id})}><i class="bi bi-play-fill" aria-hidden="true"></i> Resume</button>
         {/if}
@@ -556,6 +669,7 @@
             <h3 class="director-detail-title tone-{eventTone(event)}"><i class="bi {TONE_ICONS[eventTone(event)]}" aria-hidden="true"></i> {eventSummary(event)}</h3>
             <p class="director-detail-meta">{new Date(event.created_at).toLocaleString()} · <code>{event.kind}</code></p>
               {@render regionPreview(event)}
+              {#if shownImages(event).length}<div class="director-images">{#each shownImages(event) as hash}{@render logImage(hash,"What Director was shown")}{/each}</div>{/if}
               {#if event.detail?.images && Array.isArray(event.detail.images)}<div class="director-images">{#each event.detail.images as hash}{@render logImage(hash,"Sent to model or proofreader")}{/each}</div>{/if}
               {#if event.detail?.sent && Array.isArray(event.detail.sent)}<div class="director-images">{#each event.detail.sent as hash}{@render logImage(hash,"Exact proofreader input")}{/each}</div>{/if}
               {#if event.detail?.input?.images && Array.isArray(event.detail.input.images)}<div class="director-images">{#each event.detail.input.images as item}{#if item.imageAsset}{@render logImage(item.imageAsset,"Exact model input")}{/if}{/each}</div>{/if}
@@ -567,7 +681,7 @@
               <div class="director-log-fields">
                 {#each logFields(event.detail,event.kind) as field}
                   {@const view=logView(field.value)}
-                  {#if view.json}<details class="director-log-field"><summary>{field.label}</summary><pre class="director-log-json">{view.text}</pre></details>
+                  {#if view.json}<details class="director-log-field" open={!!field.key&&ANSWER_FIELDS.has(field.key)}><summary>{field.label}</summary><pre class="director-log-json">{view.text}</pre></details>
                   {:else}<section class="director-log-field"><h4>{field.label}</h4><div class="director-log-text">{tidy(view.text)}</div></section>{/if}
                 {/each}
               </div>
@@ -690,6 +804,13 @@
   .director-region-preview rect.tone-added{stroke:#ff00d4;fill:rgba(255,0,212,.12)}
   .director-region-preview rect.tone-before{stroke:#8a8f99;stroke-dasharray:6 4}
   .director-region-preview rect.tone-rejected{stroke:#e0473f;stroke-dasharray:6 4}
+  .director-region-preview rect.tone-existing{stroke:#1e9bff;fill:rgba(30,155,255,.08)}
+  /* The whole page, wide enough to read, scrolling down tall webtoon pages. */
+  .director-region-preview.coverage{max-height:70vh;overflow:auto}
+  .director-region-preview.coverage svg{height:auto;width:min(480px,100%)}
+  .director-coverage-legend{font-size:.75rem;color:var(--hud-muted,#aaa);margin:10px 0 0;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .director-coverage-legend span{display:inline-block;width:14px;height:10px;border:2px solid}
+  .director-coverage-legend .tone-existing{border-color:#1e9bff}.director-coverage-legend .tone-added{border-color:#ff00d4}.director-coverage-legend .tone-before{border-color:#8a8f99;border-style:dashed}
   .director-images{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.director-image-button{padding:0;border:1px solid var(--d-line);background:transparent;cursor:zoom-in;max-width:100%;border-radius:3px}.director-image-button:focus-visible{outline:2px solid var(--d-accent);outline-offset:3px}.director-images img{max-width:min(260px,100%);max-height:300px;object-fit:contain;background:white;display:block}
 
   @media(max-width:1100px){.director-log{grid-template-columns:minmax(240px,45%) minmax(0,1fr)}.director-model{flex-basis:180px}}

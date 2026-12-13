@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { QWEN_38_27B_ID } from '../src/lib/qwenModels';
+import { CLI_ADAPTER_DEFS } from '../src/lib/cliAdapterDefs';
+import { readdirSync, symlinkSync } from 'node:fs';
 
 const root = await mkdtemp(join(tmpdir(), 'scan-fresh-'));
 const dataDir = join(root, 'data');
@@ -13,6 +15,14 @@ const binDir = join(root, 'bin');
 await mkdir(dataDir, { recursive: true });
 await mkdir(homeDir, { recursive: true });
 await mkdir(binDir, { recursive: true });
+// The system's own commands, minus the CLI tools: a machine with them installed in
+// /usr/bin must still look like a fresh install to discovery, which searches PATH.
+const systemBin = join(root, 'system-bin');
+await mkdir(systemBin, { recursive: true });
+const cliCommands = new Set<string>(CLI_ADAPTER_DEFS.map((item) => item.discovery.command));
+for (const dir of ['/usr/bin', '/bin'])
+	for (const name of readdirSync(dir))
+		if (!cliCommands.has(name)) try { symlinkSync(join(dir, name), join(systemBin, name)); } catch {}
 
 const HOST_LEAK = /\/home\/inno\b|\/www\/scan\/data\b|SCAN_GPU_MODE=komatose/;
 
@@ -50,7 +60,7 @@ process.env.SCAN_ROOT = root;
 process.env.SCAN_DATA_DIR = dataDir;
 process.env.DATABASE_URL = join(dataDir, 'scan.db');
 process.env.HOME = homeDir;
-process.env.PATH = `/usr/bin:/bin`;
+process.env.PATH = systemBin;
 process.env.LLAMASWAP_URL = 'http://127.0.0.1:1/v1';
 
 const TRANSLATE_JSON = JSON.stringify({

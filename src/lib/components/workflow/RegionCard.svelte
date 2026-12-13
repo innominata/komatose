@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { originLabel } from "$lib/textOrigin";
   import { glossaryCharacters, characterLabel, resolveCharacter, type CharacterAssignment } from '$lib/characters';
   import "./studio-controls.css";
   import TranscriptionDecisionView from "../TranscriptionDecision.svelte";
@@ -126,6 +127,10 @@
     return !!ontextdrop && canEdit && !busy && line.sourceState !== "ignored" &&
       types.includes("text/plain") && !types.includes("Files");
   }
+  /** A reformat keeps the words, so the English keeps its origin. */
+  function keepOrigin() {
+    return line.bodyBy ? { bodyBy: line.bodyBy } : {};
+  }
 </script>
 
 {#snippet suggestionList()}
@@ -251,6 +256,7 @@
   <div class="field">
     <div class="field-head">
       <span class="flabel">{sourceLabel}</span>
+      {#if originLabel(line.sourceBy)}<span class="origin" data-find="source-origin" title="Who wrote this source">{originLabel(line.sourceBy)}</span>{/if}
       <button
         class="small"
         disabled={!canEdit || busy || aiRunning || !line.placed || line.sourceState === "ignored"}
@@ -298,18 +304,19 @@
   <div class="field">
     <div class="field-head">
       <label class="flabel" for={`english-${line.id}`}>English</label>
+      {#if originLabel(line.bodyBy)}<span class="origin" data-find="english-origin" title="Who wrote this English">{originLabel(line.bodyBy)}</span>{/if}
       <span class="head-actions">
       <button class="small" data-find="sentence-case" aria-label="Sentence case" disabled={!canEdit || !line.body.trim()}
         title="Re-case the text: lowercase everything except the start of each sentence, the word I and glossary names."
         onclick={() => {
           const next = sentenceCase(line.body, glossaryNames(glossary));
-          if (next !== line.body) onedit(line, { body: next });
+          if (next !== line.body) onedit(line, { body: next, ...keepOrigin() });
         }}><i class="bi bi-type" aria-hidden="true"></i> Aa</button>
       <button class="small" data-find="format-english" disabled={!canEdit || !line.body.trim()}
         title="Break the line after every , . ? ! and remove double quotes and extra spaces. Tip: Ctrl-click a space in the text to break there."
         onclick={() => {
           const next = formatLettering(line.body);
-          if (next !== line.body) onedit(line, { body: next });
+          if (next !== line.body) onedit(line, { body: next, ...keepOrigin() });
         }}><i class="bi bi-text-paragraph" aria-hidden="true"></i> Format</button>
       <button
         class="small"
@@ -396,6 +403,9 @@
   .field-head { display: flex; align-items: center; justify-content: space-between; }
   .head-actions { display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
   .flabel { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--hud-muted); margin: 0; }
+  /* Who wrote the text: a model's name, or Manual. Sits beside the field's name. */
+  .origin { margin: 0 auto 0 7px; padding: 0 6px; border: 1px solid var(--hud-line, rgba(255, 255, 255, 0.14)); border-radius: 9px;
+    font-size: 11px; line-height: 16px; color: var(--hud-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 55%; }
   .helpers { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .kana-wrap { width: 100%; }
   .btn-row { display: flex; gap: 6px; align-items: center; }

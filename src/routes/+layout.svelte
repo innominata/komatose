@@ -22,6 +22,8 @@
 	const isPreview = $derived(data.path.startsWith('/p/'));
 	const isEditor = $derived(data.path.includes('/episodes/'));
 	const isAccount = $derived(data.path.startsWith('/account'));
+	const isChat = $derived(data.path.startsWith('/chat'));
+	const canChat = $derived(data.user?.role === 'admin' || data.user?.role === 'scanlator');
 </script>
 
 <svelte:head>
@@ -47,6 +49,9 @@
 			<div class="ms-auto d-flex align-items-center gap-3">
 				<ThemeToggle />
 				<span class="hud-kicker mb-0">{data.user.username} · {data.user.role}</span>
+				{#if canChat}
+					<a class="btn-hud-ghost text-decoration-none" class:active={isChat} href="/chat"><i class="bi bi-chat-dots"></i> Chat</a>
+				{/if}
 				<a class="btn-hud-ghost text-decoration-none" href="/account">Password</a>
 				<form method="POST" action="/logout">
 					<button class="btn-hud-ghost" type="submit">Sign out</button>
@@ -57,6 +62,11 @@
 			<a href="/" class:active={data.path === '/'} title="Series">
 				<i class="bi bi-collection"></i>
 			</a>
+			{#if canChat}
+				<a href="/chat" class:active={isChat} title="Chat">
+					<i class="bi bi-chat-dots"></i>
+				</a>
+			{/if}
 			<a href="/account" class:active={isAccount} title="Password">
 				<i class="bi bi-key"></i>
 			</a>
@@ -71,7 +81,7 @@
 				</a>
 			{/if}
 		</nav>
-		<main class="app-content">
+		<main class="app-content" class:full={isChat}>
 			{@render children()}
 		</main>
 	</div>

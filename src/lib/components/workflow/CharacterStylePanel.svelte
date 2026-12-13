@@ -1,6 +1,6 @@
 <script lang="ts">
   import "./studio-controls.css";
-  import { applyCharStyle, commonCharStyle, remapCharRuns } from "$lib/charStyles";
+  import { applyBaselinePattern, applyCharStyle, commonCharStyle, remapCharRuns } from "$lib/charStyles";
   import { groupFontsByCategory } from "$lib/fontCategories";
   import { throttle } from "$lib/throttle";
   import type { CharRun, CharStyle, FontAsset, TextStyle } from "$lib/workflow";
@@ -37,6 +37,8 @@
   let start = $state(0);
   let end = $state(0);
   let area = $state<HTMLTextAreaElement>();
+  let baselinePattern = $state<"random" | "alternating">("random");
+  let baselineStrength = $state(50);
   const hasSelection = $derived(end > start && end <= text.length);
   const common = $derived<CharStyle>(hasSelection ? commonCharStyle(current, text.length, start, end) : {});
 
@@ -68,6 +70,12 @@
   function clearAll() {
     if (disabled) return;
     onchange([], text);
+  }
+
+  function applyPattern() {
+    if (!hasSelection || disabled) return;
+    live.cancel();
+    onchange(applyBaselinePattern(current, text, start, end, baselinePattern, baselineStrength, regionStyle.size), text);
   }
 
   const num = (v: string) => (v === "" ? undefined : Number(v));
@@ -178,6 +186,21 @@
         </span>
       </label>
     {/each}
+    <label>Baseline pattern
+      <select aria-label="Baseline pattern" bind:value={baselinePattern}>
+        <option value="random">Random</option>
+        <option value="alternating">Alternating up / down</option>
+      </select>
+    </label>
+    <label title="Maximum shift above or below the baseline, as a percentage of the region font size. Autofit scales it with the text. Capped at 200 pt.">
+      Baseline strength (%)
+      <input type="number" aria-label="Baseline strength (%)" min="0" max="100" step="1" bind:value={baselineStrength} />
+    </label>
+    <div class="wide control-row">
+      <button type="button" onclick={applyPattern}>Apply baseline pattern</button>
+      <button type="button" onclick={() => set({ baselineShift: undefined })}>Clear baseline shifts</button>
+    </div>
+    <p class="wide panel-hint">Applies to selected characters. 50% shifts each glyph up or down by up to half the font size. Apply Random again for a new pattern. Exports as editable Photoshop baseline shifts.</p>
     <label>Emphasis
       <span class="cs-field">
         <select value={common.emphasis ?? ""} onchange={(e) => set({ emphasis: e.currentTarget.value || undefined })}>

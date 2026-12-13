@@ -20,6 +20,8 @@ import time
 import urllib.request
 import zipfile
 
+from model_download_deps import hf_urlopen
+
 ROOT = Path(__file__).resolve().parents[1]
 REVISION = '5dd97423e0fbf2404264979136d47e8101144046'
 WEIGHT_SHA256 = 'bcd9525291677f467f0603509a0ca3df35711b4e3417cefce8da6bfc97164f45'
@@ -89,7 +91,7 @@ def fetch(url, destination, sha256=None, size=None):
         try:
             digest = hashlib.sha256()
             print(f'Downloading {url}', flush=True)
-            with urllib.request.urlopen(url, timeout=120) as response, partial.open('wb') as output:
+            with hf_urlopen(url, timeout=120) as response, partial.open('wb') as output:
                 while chunk := response.read(1024 * 1024):
                     digest.update(chunk)
                     output.write(chunk)

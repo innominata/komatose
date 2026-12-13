@@ -10,6 +10,8 @@ import subprocess
 import time
 import urllib.request
 
+from model_download_deps import hf_urlopen
+
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.environ.get('SCAN_DATA_DIR', ROOT / 'data'))
 RUNTIME = Path(os.environ.get('SCAN_DECIDER_RUNTIME_DIR', DATA / 'runtimes/llama-decider'))
@@ -53,8 +55,7 @@ def download(name, size, sha):
                     return
                 part.unlink()
                 offset = 0
-            req = urllib.request.Request(url, headers={'Range': f'bytes={offset}-'} if offset else {})
-            with urllib.request.urlopen(req, timeout=60) as response:
+            with hf_urlopen(url, {'Range': f'bytes={offset}-'} if offset else {}, timeout=60) as response:
                 resumed = offset > 0 and response.status == 206
                 if resumed and not response.headers.get('Content-Range', '').startswith(f'bytes {offset}-'):
                     raise RuntimeError('Download server returned an incorrect byte range')

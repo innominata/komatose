@@ -45,6 +45,7 @@
 		"test:translation-task": "node --import tsx tests/translation-task.test.ts && node --import tsx tests/ocr-translation.test.ts",
 		"test:ko-en": ".venv-review/bin/python tests/test_ko_en_translate.py",
 		"test:korean-ocr": "node --import tsx tests/korean-ocr-models.test.ts && .venv-ocr/bin/python tests/test_korean_ocr.py",
+		"test:font-reader": "node --import tsx tests/font-readers.test.ts && node --import tsx tests/reader-gold.test.ts && node --import tsx tests/reader-training.test.ts && .venv-workflow/bin/python tests/test_font_reader.py",
 		"test:compact-notes": "node --import tsx tests/compact-notes.test.ts",
 		"test:page-describe": "node --import tsx tests/page-describe.test.ts",
 		"test:vision-read": "node --import tsx tests/vision-read.test.ts",
@@ -118,6 +119,7 @@
 		"test:browser-stack-spacing": "node scripts/test-browser.mjs scripts/check-browser-stack-spacing.mjs",
 		"test:browser-color-swatch": "node scripts/test-browser.mjs scripts/check-browser-color-swatch.mjs",
 		"test:browser-detection-report": "node scripts/test-browser.mjs scripts/check-browser-detection-report.mjs",
+		"test:browser-reader-training": "node scripts/test-browser.mjs scripts/check-browser-reader-training.mjs",
 		"tune:detection": "tsx scripts/tune-detection.ts",
 		"test:model-packages": "node --import tsx tests/model-packages.test.ts"
 	},

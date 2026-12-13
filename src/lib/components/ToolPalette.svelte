@@ -158,7 +158,7 @@
   let x = $state(80);
   let y = $state(80);
   let dragging = $state(false);
-  let paletteEl: HTMLDivElement;
+  let paletteEl = $state<HTMLDivElement>();
   let dragOffset = { x: 0, y: 0 };
 
   $effect(() => {
@@ -260,9 +260,13 @@
     );
   }
 
+  let cleanupDrag: (() => void) | undefined;
+  $effect(() => () => cleanupDrag?.());
+
   function onHandleDown(e: PointerEvent) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || !paletteEl) return;
     e.preventDefault();
+    cleanupDrag?.();
     const rect = paletteEl.getBoundingClientRect();
     const left = rect.left;
     const top = rect.top;
@@ -279,15 +283,22 @@
       y = ev.clientY - dragOffset.y;
       clamp();
     };
-    const up = () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      cleanupDrag = undefined;
+    };
+    const up = () => {
+      cleanup();
       if (!dragging) return;
       dragging = false;
       persist();
     };
+    cleanupDrag = cleanup;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
   }
 
   function snap() {

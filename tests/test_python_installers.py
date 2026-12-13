@@ -236,5 +236,62 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-2:], ['-c', '/tmp/pins'])
 
 
+class HuggingFaceTokenTests(unittest.TestCase):
+    def setUp(self):
+        import model_download_deps as deps
+        self.deps = deps
+
+    def test_hf_key_wins_and_is_exported_as_hf_token(self):
+        with patch.dict(os.environ, {'HF_KEY': 'hf_key_value', 'HF_TOKEN': 'other'}):
+            self.assertEqual(self.deps.use_hf_token(), 'hf_key_value')
+            self.assertEqual(os.environ['HF_TOKEN'], 'hf_key_value')
+
+    def test_token_is_read_from_env_file(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True), \
+                patch.object(self.deps, 'ROOT', Path(tmp)):
+            (Path(tmp) / '.env').write_text('# comment\nexport HF_KEY="hf_from_file"\n')
+            self.assertEqual(self.deps.hf_token(), 'hf_from_file')
+
+    def test_token_goes_to_hugging_face_only_and_not_past_a_redirect(self):
+        import http.server
+        import threading
+        seen = {}
+
+        def server(handler):
+            httpd = http.server.HTTPServer(('127.0.0.1', 0), handler)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            self.addCleanup(httpd.shutdown)
+            return httpd.server_address[1]
+
+        class Cdn(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen['cdn'] = self.headers.get('Authorization')
+                self.send_response(200); self.end_headers(); self.wfile.write(b'weights')
+
+            def log_message(self, *args):
+                pass
+
+        cdn = server(Cdn)
+
+        class Hub(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen['hub'] = self.headers.get('Authorization')
+                self.send_response(302); self.send_header('Location', f'http://localhost:{cdn}/file'); self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        hub = server(Hub)
+        with patch.dict(os.environ, {'HF_KEY': 'hf_secret'}), patch.object(self.deps, 'HF_HOSTS', {'127.0.0.1'}):
+            with self.deps.hf_urlopen(f'http://127.0.0.1:{hub}/resolve/x') as response:
+                self.assertEqual(response.read(), b'weights')
+            self.assertEqual(seen['hub'], 'Bearer hf_secret')
+            self.assertIsNone(seen['cdn'], 'the token must not follow the redirect to another host')
+            seen.clear()
+            with self.deps.hf_urlopen(f'http://localhost:{cdn}/other') as response:
+                response.read()
+            self.assertIsNone(seen['cdn'], 'other hosts never get the token')
+
+
 if __name__ == '__main__':
     unittest.main()

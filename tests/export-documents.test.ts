@@ -79,9 +79,9 @@ test('bilingual and English scripts retain region types, stable IDs, scene notes
 test('script export can omit empty pages and region IDs', () => {
   sqlite.prepare("INSERT INTO images(id,episode_id,filename,original_name,sort_order,width,height,caption,page_number,created_at,updated_at) VALUES('empty-page','first','blank.png','blank.png',1,100,200,'Blank',3,1,1)").run();
   const withEmpty = chapterScript(captureExportMetadata(series, episode), true);
-  assert.match(withEmpty, /--- Page 3 ---[\s\S]*Scene notes:\nBlank[\s\S]*\[No regions\]/);
+  assert.match(withEmpty, /--- Page 2 ---[\s\S]*Scene notes:\nBlank[\s\S]*\[No regions\]/);
   const withoutEmpty = chapterScript(captureExportMetadata(series, episode), true, { includeEmptyPages: false });
-  assert.doesNotMatch(withoutEmpty, /--- Page 3 ---|\[No regions\]/);
+  assert.doesNotMatch(withoutEmpty, /--- Page 2 ---|\[No regions\]/);
   assert.match(withoutEmpty, /--- Page 1 ---/);
   const noIds = chapterScript(snapshot(), true, { includeIds: false });
   assert.doesNotMatch(noIds, /ID: early|ID: late|ID: unplaced/);
@@ -167,4 +167,54 @@ test('attribution appears for licensed works and empty/unlabelled pages remain c
   assert.match(text, /Page 1 \(unnumbered\)/);
   assert.match(text, /Scene notes:\n\[none saved\]/);
   assert.match(text, /\[No regions\]/);
+});
+
+test('typeset rows pair saved Korean and English on one line under every page heading', () => {
+  const snap = snapshot();
+  snap.issues = [];
+  const early = snap.pages[0].regions.find(region => region.line.id === 'early')!;
+  early.line.source = '안녕\r\n하세요\t친구';
+  early.line.body = 'Hello\nthere\rfriend';
+  snap.pages[0].regions.find(region => region.line.id === 'late')!.data.renderEnabled = false;
+  snap.pages[1].image.pageNumber = null;
+  const document = exportDocument([snap], 'typeset-script.txt');
+  assert.equal(document.mime, 'text/plain');
+  assert.equal(document.text, 'Chapter 1 Page 1\nKorean\tTypeset English\n안녕 하세요 친구\tHello there friend\n\nChapter 1 Page 2\nKorean\tTypeset English\n');
+  assert.doesNotMatch(document.text, /unplaced|ignored|Scene|Speaker|Region/);
+  assert.equal(exportDocument([snapshot()], 'typeset-script.txt').text, '');
+});
+
+test('typeset script exports all completed chapters in order and excludes stale completion marks', async () => {
+  const none = await POST(event({ file: 'typeset-script.txt' }));
+  assert.equal(none.status, 422);
+  assert.match((await none.json()).error, /No completed chapters/);
+  const { PAGE_STEPS, pageStepStamp } = await import('../src/lib/workflow');
+  for (const id of ['third', 'first']) {
+    const chapter = (await getEpisode(id))!;
+    const snap = captureExportMetadata(series, chapter);
+    for (const page of snap.pages) {
+      const doc = getDoc<any>(`page:${page.image.id}`, {});
+      const pageLines = page.regions;
+      const completed = Object.fromEntries(PAGE_STEPS.map(step => [step,
+        pageStepStamp(step, doc.data, pageLines.map(region => region.line), [], pageLines.map(region => ({ id: region.line.id, data: region.data }))),
+      ]));
+      putDoc(id, `page:${page.image.id}`, { ...doc.data, completed }, doc.revision);
+    }
+  }
+  const before = sqlite.prepare('SELECT total_changes() AS changes').get();
+  // Selection is deliberately different: this format always includes the whole completed series.
+  const response = await POST(event({ episodeIds: ['second'], file: 'typeset-script.txt' }));
+  assert.equal(response.status, 200, await response.clone().text());
+  const result = await response.json();
+  assert.equal(result.chapterCount, 2);
+  assert.ok(result.document.text.indexOf('Chapter 1 Page 1') < result.document.text.indexOf('Chapter 3 Page 1'));
+  assert.doesNotMatch(result.document.text, /Chapter 2/);
+  assert.equal(result.document.text.match(/안녕하세요\tHello there/g).length, 3);
+  assert.deepEqual(sqlite.prepare('SELECT total_changes() AS changes').get(), before);
+  sqlite.prepare("UPDATE lines SET body='Edited after completion' WHERE id='early'").run();
+  const stale = await (await POST(event({ file: 'typeset-script.txt' }))).json();
+  assert.equal(stale.chapterCount, 1);
+  assert.doesNotMatch(stale.document.text, /Chapter 1/);
+  assert.match(stale.document.text, /Chapter 3 Page 1/);
+  assert.equal((await POST(event({ file: 'typeset-script.txt' }, null))).status, 401);
 });

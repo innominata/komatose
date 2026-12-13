@@ -849,3 +849,116 @@ test('read-drawing API validates drawings and requires current evidence for the 
   assert.equal(none.status, 400, reason);
   assert.match(reason, /current passing|Read Text|OCR|test/i);
 });
+
+test('Localize Raw saves the chat reply as a reusable raw proofread and follow-ups continue its conversation', async () => {
+  const { setLocalizeModel, localizeSettings } = await import('../src/lib/server/localizeRaw');
+  const { listMessages } = await import('../src/lib/server/chatService');
+  const { saveCapabilityResults } = await import('../src/lib/server/modelRegistryStore');
+  const { currentRawProofread, pageProofreadCall } = await import('../src/lib/pageProofread');
+  const row = createLocalHttpRow({ name: 'Localizer', slug: 'localizer-fixture' });
+  saveCapabilityResults(row.id, ['conversation', 'imageUnderstanding'].map(capability => ({
+    capability, operation: capability, ok: true, outcome: 'passed', fingerprint: 'fixture', at: Date.now(),
+  })) as any);
+  const user = { id: 'human', role: 'admin' } as any;
+  setLocalizeModel(user, series, row.id);
+  const { localMaskFixture } = await import('./local-ocr-fixture');
+  const upscaler = await localMaskFixture({ upscale: true });
+  const cropRegions = (await listLines(episode.id)).filter(line => line.imageId === 'p' && line.sourceState !== 'ignored');
+  const originalFetch = globalThis.fetch;
+  const sent: any[] = [];
+  globalThis.fetch = async (_url, init) => {
+    const payload = JSON.parse(String(init?.body)); sent.push(payload);
+    const reply = sent.length === 1 ? '原文 — A natural English line.\nSFX: Bang!' : 'Keep the voice casual.';
+    return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+  };
+  try {
+    const { jobId } = startPageProofread({ series, episode, imageId: 'p', mode: 'raw', localizeUser: user });
+    const job = await finished(jobId);
+    assert.equal(job.state, 'completed', job.error || '');
+    assert.equal(job.payload.mode, 'raw');
+    assert.equal(job.payload.method, 'localize');
+    assert.equal(job.progress.snapshot.typeset, undefined);
+    assert.equal(job.progress.critique, '原文 — A natural English line.\nSFX: Bang!');
+    assert.equal(currentRawProofread([job], 'p')?.id, jobId);
+    assert.equal(pageProofreadCall({ id: job.id, kind: job.kind, state: job.state, payload: job.payload }), 'Localize Raw');
+    const parts = sent[0].messages.at(-1).content;
+    assert.ok(cropRegions.length > 0);
+    assert.equal(parts.filter((part: any) => part.type === 'image_url').length, 1 + cropRegions.length);
+    assert.equal(job.progress.snapshot.regionCrops.length, cropRegions.length);
+    const upscaleCalls = await upscaler.calls();
+    assert.equal(upscaleCalls.length, cropRegions.length);
+    assert.ok(upscaleCalls.every(call => call.cmd === 'upscale' && call.scale === 2));
+    const chatImages = listMessages(String(job.payload.conversationId))[0].images;
+    assert.equal(chatImages.length, 1 + cropRegions.length);
+    assert.equal(chatImages[1].id, job.progress.snapshot.regionCrops[0].hash);
+    assert.doesNotMatch(parts[0].text, /Regions|Saved page script|Canonical series names/);
+    assert.equal(sent[0].response_format, undefined);
+    assert.equal(job.payload.conversationId, localizeSettings(user, series).conversationId);
+    const followup = startPageProofreadFollowUp({ series, episode, parentJobId: jobId, user, prompt: 'Make the voice casual.' });
+    const answer = await finished(followup.jobId);
+    assert.equal(answer.state, 'completed', answer.error || '');
+    assert.equal(answer.payload.conversationId, job.payload.conversationId);
+    assert.equal(answer.progress.critique, 'Keep the voice casual.');
+    assert.equal(listMessages(String(job.payload.conversationId)).length, 4);
+    assert.ok(sent[1].messages.some((m: any) => m.role === 'assistant' && m.content === job.progress.critique));
+    const repeated = startPageProofread({ series, episode, imageId: 'p', mode: 'raw', localizeUser: user });
+    const reused = await finished(repeated.jobId);
+    assert.equal(reused.state, 'completed', reused.error || '');
+    assert.equal((await upscaler.calls()).length, upscaleCalls.length, 'a repeated localization loads saved crops without running the upscaler');
+    assert.deepEqual(reused.progress.snapshot.regionCrops, job.progress.snapshot.regionCrops);
+  } finally { globalThis.fetch = originalFetch; upscaler.restore(); }
+});
+
+
+test('Localize All Raw reads regionless chapter pages in order, keeps chat context and reuses replies', async () => {
+  const { setLocalizeModel } = await import('../src/lib/server/localizeRaw');
+  const { saveCapabilityResults } = await import('../src/lib/server/modelRegistryStore');
+  const { createJob, updateJob } = await import('../src/lib/server/jobs');
+  const row = createLocalHttpRow({ name: 'Chapter localizer', slug: 'chapter-localizer' });
+  saveCapabilityResults(row.id, ['conversation', 'imageUnderstanding'].map(capability => ({
+    capability, operation: capability, ok: true, outcome: 'passed', fingerprint: 'fixture', at: Date.now(),
+  })) as any);
+  const user = { id: 'human', role: 'admin' } as any;
+  setLocalizeModel(user, series, row.id);
+  sqlite.prepare("INSERT INTO episodes(id,series_id,slug,title,created_at,updated_at) VALUES('localize-e','s','localize','Localization chapter',1,1)").run();
+  const chapter = (await getEpisode('localize-e'))!;
+  const raw = await sharp({ create: { width: 32, height: 32, channels: 3, background: 'white' } }).png().toBuffer();
+  for (const [sortOrder, id] of ['localize-saved', 'localize-first', 'localize-second'].entries()) {
+    const file = await saveImageFile({ seriesSlug: 's', episodeSlug: 'localize', sortOrder,
+      originalName: `${id}.png`, bytes: raw, mime: 'image/png' });
+    await db.insert(images).values({ id, episodeId: chapter.id, ...file, originalName: `${id}.png`, sortOrder, createdAt: 1, updatedAt: 1 });
+  }
+  const saved = createJob(chapter.id, 'page-proofread', { imageId: 'localize-saved', mode: 'raw' });
+  updateJob(saved, 'completed', { critique: 'Saved standard raw reading' });
+  const originalFetch = globalThis.fetch;
+  const sent: any[] = [];
+  let releaseFirst: (() => void) | undefined;
+  globalThis.fetch = async (_url, init) => {
+    const payload = JSON.parse(String(init?.body));
+    sent.push(payload);
+    if (sent.length === 1) await new Promise<void>(resolve => { releaseFirst = resolve; });
+    return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: `Localized page ${sent.length}` } }] })}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+  };
+  try {
+    const batch = await startChapterRawProofread({ series, episode: chapter, localizeUser: user });
+    assert.equal(batch.total, 2);
+    assert.equal(batch.skipped, 1);
+    for (let i = 0; i < 500 && !releaseFirst; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(releaseFirst);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].messages.at(-1).content[0].text, /Page 2/);
+    releaseFirst();
+    for (let i = 0; i < 500 && listJobs(chapter.id).find(j => j.id === batch.jobId)?.state === 'running'; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    const jobs = listJobs(chapter.id);
+    assert.equal(jobs.find(j => j.id === batch.jobId)?.state, 'completed');
+    assert.equal(jobs.find(j => j.id === batch.jobId)?.payload.method, 'localize');
+    assert.equal(sent.length, 2);
+    assert.match(sent[1].messages.at(-1).content[0].text, /Page 3/);
+    assert.ok(sent[1].messages.some((m: any) => m.role === 'assistant' && m.content === 'Localized page 1'));
+    const localized = jobs.filter(j => j.kind === 'page-proofread' && j.payload.method === 'localize');
+    assert.equal(localized.length, 2);
+    assert.equal(localized[0].payload.conversationId, localized[1].payload.conversationId);
+    await assert.rejects(startChapterRawProofread({ series, episode: chapter, localizeUser: user }), /Every chapter page already has a raw reply/);
+    assert.equal(sent.length, 2);
+  } finally { releaseFirst?.(); globalThis.fetch = originalFetch; }
+});

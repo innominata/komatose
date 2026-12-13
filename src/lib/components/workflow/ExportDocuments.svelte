@@ -12,6 +12,7 @@
   let includeIds = $state(true);
   let document = $state<ExportDocument | null>(null);
   let loading = $state(false);
+  let chapterCount = $state(0);
   let error = $state('');
   let copied = $state(false);
   let selectText = $state(false);
@@ -19,6 +20,7 @@
   let controller: AbortController | undefined;
   let generation = 0;
   const isScript = $derived(file === 'bilingual.txt' || file === 'english.txt');
+  const allCompleted = $derived(file === 'typeset-script.txt');
   const endpoint = $derived(`/api/series/${encodeURIComponent(seriesId)}/export-documents`);
 
   async function responseJson(response: Response) {
@@ -33,7 +35,7 @@
     selectText = false;
     error = '';
     document = null;
-    if (!selected.length) { loading = false; return; }
+    if (!allCompleted && !selected.length) { loading = false; return; }
     controller = new AbortController();
     loading = true;
     try {
@@ -41,7 +43,7 @@
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ episodeIds: selected, file, includeSceneNotes, includeEmptyPages, includeIds }), signal: controller.signal,
       }));
-      if (current === generation) document = data.document;
+      if (current === generation) { document = data.document; chapterCount = data.chapterCount; }
     } catch (e) {
       if (current === generation && !(e instanceof Error && e.name === 'AbortError')) error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -95,7 +97,7 @@
   <header>
     <div><h3><i class="bi bi-file-earmark-text" aria-hidden="true"></i> Scripts &amp; metadata</h3>
       <p>Read, copy, or download saved text. Select several chapters for one proofreading script.</p></div>
-    <button type="button" disabled={loading || !selected.length} onclick={() => load()} title="Reload the latest saved content"><i class="bi bi-arrow-clockwise" aria-hidden="true"></i> Refresh</button>
+    <button type="button" disabled={loading || (!allCompleted && !selected.length)} onclick={() => load()} title="Reload the latest saved content"><i class="bi bi-arrow-clockwise" aria-hidden="true"></i> Refresh</button>
   </header>
   <div class="document-controls">
     <label>File<select value={file} onchange={e => { file = e.currentTarget.value as ExportDocumentId; void load(); }} disabled={!chapters.length}>
@@ -107,6 +109,9 @@
     <button type="button" disabled={!document || loading} onclick={copy}>{copied ? 'Copied' : 'Copy'}</button>
     <button type="button" disabled={!document || loading} onclick={download}>Download file</button>
   </div>
+  {#if allCompleted}
+    <p>Includes all chapters with every page marked complete in Translate, Review, Clean, and Typeset. Each page lists Korean and Typeset English in tab-separated rows, with line breaks replaced by spaces.</p>
+  {:else}
   <details>
     <summary>Chapters ({selected.length} selected)</summary>
     <div class="chapter-actions">
@@ -119,10 +124,11 @@
       {/each}
     </div>
   </details>
+  {/if}
   {#if error}<p role="alert" class="error">{error}</p>{/if}
   {#if selectText}<p role="status">Text selected. Press Ctrl+C (or ⌘C) to copy.</p>{/if}
   <div class="file-status" role="status">
-    {#if loading}Loading saved content…{:else if document}{document.filename} · {selected.length} chapter{selected.length === 1 ? '' : 's'} · {document.text.length.toLocaleString()} characters{:else if !selected.length}Select a chapter to view its files.{/if}
+    {#if loading}Loading saved content…{:else if document}{document.filename} · {chapterCount} chapter{chapterCount === 1 ? '' : 's'} · {document.text.length.toLocaleString()} characters{:else if !allCompleted && !selected.length}Select a chapter to view its files.{/if}
   </div>
   <textarea bind:this={viewer} readonly value={document?.text ?? ''} aria-label="Metadata file contents" aria-busy={loading} spellcheck="false" wrap="soft"></textarea>
 </section>

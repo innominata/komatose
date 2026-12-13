@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { applySizeRamp, stackText } from '../src/lib/charStyles';
+import { applyBaselinePattern, applySizeRamp, stackText } from '../src/lib/charStyles';
 import { parseSizeRamp, rampGeometry } from '../src/lib/sizeRamp';
 import { DEFAULT_STYLE, styleIsOwned } from '../src/lib/workflow';
 
@@ -22,6 +22,34 @@ const sizes = (runs: { start: number; end: number; style: { size?: number } }[],
 	for (const r of runs) for (let i = r.start; i < r.end; i++) out[i] = r.style.size;
 	return out;
 };
+
+test('baseline patterns affect selected graphemes, skip spaces and preserve other styles', () => {
+  const body = 'xA e\u0301 😀Z';
+  const existing = [{ start: 1, end: 8, style: { fill: '#ff0000', baselineShift: 3 } }];
+  const result = applyBaselinePattern(existing, body, 1, 8, 'alternating', 50, 20);
+  const at = (i: number) => result.find(r => r.start <= i && r.end > i)?.style;
+  assert.equal(at(0), undefined);
+  assert.equal(at(1)?.baselineShift, 10);
+  assert.equal(at(2)?.baselineShift, 3, 'space keeps its original shift');
+  assert.equal(at(3)?.baselineShift, -10);
+  assert.equal(at(4)?.baselineShift, -10, 'combining accent moves with its letter');
+  assert.equal(at(6)?.baselineShift, 10);
+  assert.equal(at(7)?.baselineShift, 10, 'both UTF-16 halves share the shift');
+  assert.equal(at(8), undefined, 'outside the selection');
+  assert.equal(at(3)?.fill, '#ff0000');
+  assert.deepEqual(applyBaselinePattern(result, body, 1, 8, 'alternating', 50, 20), result, 'reapply does not accumulate');
+  const partial = applyBaselinePattern([], body, 4, 7, 'alternating', 50, 20);
+  assert.deepEqual(partial, [], 'partial graphemes are left intact');
+});
+
+test('random baseline shifts cover both directions and stay within strength', () => {
+  const samples = [0, 0.25, 0.75, 1];
+  const result = applyBaselinePattern([], 'ABCD', 0, 4, 'random', 50, 20, () => samples.shift()!);
+  assert.deepEqual(result.map(r => r.style.baselineShift), [-10, -5, 5, 10]);
+  assert.deepEqual(applyBaselinePattern(result, 'ABCD', 0, 4, 'alternating', 0, 20), [
+    { start: 0, end: 4, style: { baselineShift: 0 } },
+  ]);
+});
 
 test('a ramp grows consecutive glyphs along each paragraph; spaces follow the next glyph', () => {
 	const runs = applySizeRamp([], 'ab c\nxy', { from: 50, to: 100 });

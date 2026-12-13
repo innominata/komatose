@@ -171,13 +171,13 @@ async function call(
 		const onAbort = () => {
 			state.pending.delete(id);
 			clearTimeout(timer);
-			state.proc.kill('SIGKILL');
+			if (state.pending.size === 0) state.proc.kill('SIGKILL');
 			reject(opts.abort?.reason || new DOMException('Cancelled', 'AbortError'));
 		};
 		const timer = setTimeout(() => {
 			state.pending.delete(id);
 			opts.abort?.removeEventListener('abort', onAbort);
-			state.proc.kill('SIGKILL');
+			if (state.pending.size === 0) state.proc.kill('SIGKILL');
 			reject(new Error(`OCR worker timed out (${String(payload.cmd || 'ocr')})`));
 		}, opts.timeoutMs);
 		state.pending.set(id, {

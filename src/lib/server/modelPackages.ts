@@ -234,6 +234,8 @@ export function packageRows(existing: ModelRow[]): ModelRow[] {
       seeded: old?.seeded ?? false, operationsLocked: false, packageId: p.id,
       managedLaunch: old && 'managedLaunch' in old ? old.managedLaunch : p.config?.launch as ModelRow['managedLaunch'],
       http: old?.http ?? (typeof p.config?.baseUrl === 'string' ? { baseUrl: p.config.baseUrl, apiKeyEnv: String(p.config.apiKeyEnv || '') } : undefined),
+      // A package-only row (a trained font reader) states its languages; seeds keep their own.
+      languages: old?.languages ?? (Array.isArray(p.config?.languages) ? p.config.languages.filter((lang: unknown): lang is string => typeof lang === 'string') as ModelRow['languages'] : undefined),
     });
   }
   return [...rows.values()].map(row => {

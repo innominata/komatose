@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { MANUAL_ORIGIN } from "$lib/textOrigin";
   import { directorUnresolvedNote } from "$lib/directorNotes";
   import { WAND_GROW_DEFAULT, WAND_TOLERANCE_DEFAULT } from "$lib/maskWand";
   import { rampDragPoint, rampGeometry } from "$lib/sizeRamp";
@@ -59,6 +60,7 @@
   import PrepareOrganize from "./workflow/PrepareOrganize.svelte";
   import UploadPreviewDialog from "./workflow/UploadPreviewDialog.svelte";
   import TutorialGuide, { type TutorialStep } from "./workflow/TutorialGuide.svelte";
+  import LocalizeRawSettings from "./workflow/LocalizeRawSettings.svelte";
   import StudioSettingsDrawer from "./workflow/StudioSettingsDrawer.svelte";
   import RegionContextMenu from "./workflow/RegionContextMenu.svelte";
   import PagesSidebar from "./workflow/PagesSidebar.svelte";
@@ -951,6 +953,36 @@
     } catch (e) { error = String(e); }
     finally { reviewImageBusy = false; }
   }
+  const canLocalize = $derived(user.role === 'admin' || user.role === 'scanlator');
+  async function openLocalizeChat() {
+    openMenu = null;
+    try {
+      const settings = await request(`${apiBase}/localize`, undefined, 'GET');
+      if (!settings.modelId) { settingsSection = 'localize'; return; }
+      const session = await request(`${apiBase}/localize`, { action: 'open' });
+      if (await saves.flushAll()) window.location.assign(`/chat?conversation=${session.conversationId}`);
+    } catch (e) { error = String(e); }
+  }
+  async function localizeRaw(again = false) {
+    if (!page || reviewImageBusy || !canEdit) return;
+    const saved = !again ? currentRawProofread(studioState?.jobs.filter(j => j.payload?.method === 'localize') ?? [], page.id) : undefined;
+    if (saved) {
+      openSavedReply(saved.id);
+      notify('Opened this page’s saved localization.', { label: 'Localize again', run: () => void localizeRaw(true) });
+      return;
+    }
+    reviewImageBusy = true; error = '';
+    try {
+      if (!(await saves.flushAll())) throw new Error('Resolve unsaved drafts first');
+      const settings = await request(`${apiBase}/localize`, undefined, 'GET');
+      if (!settings.modelId) { settingsSection = 'localize'; return; }
+      const result = await request(`${apiBase}/page-proofread`, { imageId: page.id, mode: 'localize' });
+      proofreadJobId = result.jobId;
+      await refresh();
+      notify('The localization will be saved in Replies, Jobs and your proofreader chat.');
+    } catch (e) { error = String(e); }
+    finally { reviewImageBusy = false; }
+  }
   async function proofreadPageImages(mode: 'raw' | 'critique' = 'critique', again = false) {
     if (!page || reviewImageBusy || !canEdit) return;
     // A page already read raw opens that reply instead of paying for another reading.
@@ -978,6 +1010,19 @@
       }
       await refresh();
       notify('The proofreader reply will be saved in this page’s Replies tab and Jobs. You can keep editing with the window open.');
+    } catch (e) { error = String(e); }
+    finally { reviewImageBusy = false; }
+  }
+  async function localizeAllRaw() {
+    if (!studioState || reviewImageBusy || !canEdit || rawBatchRunning) return;
+    reviewImageBusy = true; error = '';
+    try {
+      if (!(await saves.flushAll())) throw new Error('Resolve unsaved drafts first');
+      const settings = await request(`${apiBase}/localize`, undefined, 'GET');
+      if (!settings.modelId) { settingsSection = 'localize'; return; }
+      const result = await request(`${apiBase}/page-proofread`, { scope: 'chapter', mode: 'localize' });
+      await refresh();
+      notify(`Localizing ${result.total} pages in chapter order. Saved raw replies are skipped. Follow progress in Jobs or your series chat.`);
     } catch (e) { error = String(e); }
     finally { reviewImageBusy = false; }
   }
@@ -1776,7 +1821,11 @@
         const data = await request(`${apiBase}/workflow?layoutSvgs=${chunk.map((w) => w.id).join(",")}`);
         const next = { ...layoutSvgs };
         // A region missing from the reply was deleted: record it so it is not asked for again.
-        for (const w of chunk) next[w.id] = data.svgs?.[w.id] ?? { revision: w.revision, svg: "" };
+        // Never let an older response overwrite a newer cached revision.
+        for (const w of chunk) {
+          const incoming = data.svgs?.[w.id] ?? { revision: w.revision, svg: "" };
+          if ((next[w.id]?.revision ?? -1) <= incoming.revision) next[w.id] = incoming;
+        }
         layoutSvgs = next;
       }
     } catch {
@@ -1924,6 +1973,9 @@
     saves.queue(line.id, patch, line.revision ?? 0, "body" in patch ? 150 : 400);
     // `refit` is a request to the server, not a field of the line.
     const { refit: _refit, ...fields } = patch;
+    // Typed text is a person's until the server says otherwise, as it will.
+    if ("source" in patch && patch.source !== line.source && !("sourceBy" in patch)) fields.sourceBy = MANUAL_ORIGIN;
+    if ("body" in patch && patch.body !== line.body && !("bodyBy" in patch)) fields.bodyBy = MANUAL_ORIGIN;
     if (studioState)
       patchState({ lines: studioState.lines.map((l) =>
         l.id === line.id ? { ...l, ...fields } : l,
@@ -3323,6 +3375,8 @@
       insertPosition = {};
       inspectorTab = "page";
       await refresh();
+      if (data.processingJobId)
+        notify(`Following the series upload settings: ${data.processing}. Follow it in Jobs.`);
     } catch (e) {
       error = String(e);
     } finally {
@@ -3761,8 +3815,11 @@
   function clamp(n: number, min: number, max: number) {
     return Math.max(min, Math.min(max, n));
   }
+  let cleanupResize: (() => void) | undefined;
+  $effect(() => () => cleanupResize?.());
   function startResize(event: PointerEvent, side: "pages" | "inspector") {
     event.preventDefault();
+    cleanupResize?.();
     const origin = event.clientX;
     const start = side === "pages" ? pagesWidth : inspectorWidth;
     const target = event.currentTarget as HTMLElement;
@@ -3772,13 +3829,20 @@
       if (side === "pages") pagesWidth = clamp(start + dx, 80, 280);
       else inspectorWidth = clamp(start - dx, 280, 640);
     };
-    const up = () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      cleanupResize = undefined;
+    };
+    const up = () => {
+      cleanup();
       persistLayout();
     };
+    cleanupResize = cleanup;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
   }
   /**
    * While a colour picker or opacity slider is being dragged, the panel's style changes
@@ -4439,6 +4503,7 @@
       ? nextUnfinishedPage(studioState?.images ?? [], pageId, (id) => pageStepDone(id, step.toLowerCase() as PageStep))?.id
       : undefined,
   );
+  const localizeBatchCount = $derived(studioState?.images.filter(image => !currentRawProofread(studioState!.jobs, image.id)).length ?? 0);
   const rawBatchRunning = $derived(studioState?.jobs.some(job => job.kind === 'page-proofread-batch' && ['running','queued','cancelling'].includes(job.state)) ?? false);
   /** Unfinished Review pages with regions and no current Proofread Raw reply, as the server picks them. */
   const rawBatchCount = $derived(studioState?.images.filter(image =>
@@ -4830,6 +4895,7 @@
     onresetzoom={() => setZoom(100)}
     onshortcuts={() => (keysOpen = true)}
     ontutorial={openTutorial}
+    onproofreaderchat={canLocalize ? () => void openLocalizeChat() : undefined}
   >
     <DirectorPanel {apiBase} {scope} pageId={page?.id??null} canEdit={canUpload} {busy} bind:open={directorOpen} bind:models={directorModels} bind:locked={directorLocked} onsettings={()=>settingsSection="director"}
       onnavigate={(id,region,stage)=>{choosePage(id);void switchStep(stage==='clean'?'Clean':stage==='classify'||stage==='typeset'?'Typeset':stage==='prepare'?'Prepare':'Review');if(region)selectLine(region);}} />
@@ -4956,9 +5022,11 @@
             <button type="button" class="ed-btn" data-find="translate" aria-label={scope === "chapter" ? "Translate chapter" : "Translate page"} disabled={busy || !canUpload || !translateGate.ok || (scope === "page" && !page)} title={translateGate.reason || undefined} onclick={() => scope === "chapter" || !page ? runAI("translate") : translatePage(page.id)}><i class="bi bi-translate" aria-hidden="true"></i> Translate</button>
             <button type="button" class="ed-btn" data-find="fill-missing" aria-label="Fill missing source &amp; English" title="Transcribe empty sources and fill empty English. Never overwrites." disabled={busy || !canEdit} onclick={() => fillMissing(scope === "page" ? page?.id : undefined)}><i class="bi bi-plus-square" aria-hidden="true"></i> Fill missing</button>
             {#if scope === "chapter"}
+              {#if canLocalize}<button type="button" class="ed-btn" data-find="localize-all-raw" disabled={busy || reviewImageBusy || !canEdit || !localizeBatchCount || rawBatchRunning} title="Localize chapter pages in order in your series chat. Pages with saved raw replies are skipped." onclick={() => void localizeAllRaw()}><i class="bi bi-chat-left-text" aria-hidden="true"></i> Localize All Raw</button>{/if}
               <button type="button" class="ed-btn" data-find="proofread-all-raw" disabled={busy || reviewImageBusy || !canEdit || !rawProofreadGate.ok || !rawBatchCount || rawBatchRunning} title={rawProofreadGate.reason || (rawBatchRunning ? 'A raw proofreading batch is already running. Open Jobs to view progress.' : (rawBatchCount ? 'Send unfinished Review pages with regions to the proofreader, one at a time. Pages without regions, and pages that already have a raw proofreading reply, are skipped.' : (studioState.lines.length ? 'Every unfinished Review page with regions already has a raw proofreading reply. Pages without regions are not sent.' : 'Transcribe the chapter first. Pages without regions are not sent.')))} onclick={() => void proofreadAllRaw()}><i class="bi bi-file-image" aria-hidden="true"></i> Proofread All Raw</button>
             {:else}
               <button type="button" class="ed-btn" data-find="proofread-raw" disabled={busy || reviewImageBusy || !canEdit || !page || (!rawProofreadGate.ok && !currentRawProofread(studioState.jobs, page.id))} title={page && currentRawProofread(studioState.jobs, page.id) ? 'Open this page’s saved raw reply. Its notice offers Proofread again.' : rawProofreadGate.reason || 'Send only this page’s raw image to the selected proofreader.'} onclick={() => void proofreadPageImages('raw')}><i class="bi bi-file-image" aria-hidden="true"></i> Proofread Raw</button>
+              {#if canLocalize}<button type="button" class="ed-btn" data-find="localize-raw" disabled={busy || reviewImageBusy || !canEdit || !page} title="Localize this raw page in the continuing series proofreader chat" onclick={() => void localizeRaw()}><i class="bi bi-chat-left-text" aria-hidden="true"></i> Localize Raw</button>{/if}
             {/if}
           {:else if step === "Review"}
             {#if scope === "chapter"}
@@ -5774,6 +5842,8 @@
             <p class="muted">The <strong>Fill rectangle</strong> tool always applies at once. Comparing methods on a region still asks you to pick a result.</p>
           </section>
         {:else if id === "models"}{@render translationSettings("models")}
+        {:else if id === "localize"}
+          {#if canLocalize}<LocalizeRawSettings {apiBase} />{:else}<p>Localization chats are available to scanlators and admins.</p>{/if}
         {:else if id === "director"}
           <h2>Director settings</h2>
           <p>Series memory and defaults for unattended runs.</p>
@@ -6122,6 +6192,11 @@
   .studio.wait-cursor.has-wait-ptr,
   .studio.wait-cursor.has-wait-ptr :global(*) {
     cursor: none !important;
+  }
+  /* A modal dialog sits in the browser's top layer, above the drawn pointer: use the real one. */
+  .studio.wait-cursor.has-wait-ptr :global(dialog[open]),
+  .studio.wait-cursor.has-wait-ptr :global(dialog[open] *) {
+    cursor: wait !important;
   }
   .wait-ptr {
     position: fixed;
@@ -7137,6 +7212,7 @@
   settings={aiModels}
   fallback={{ engine, model } as TaskEngine}
   engines={engineOptions}
+  lang={studioState?.preferences.lang}
   disabled={!canEdit || busy}
   onsave={async (regionAi) => {
     return saveRegionAi(regionAi);

@@ -1,5 +1,7 @@
 import { migrateDirectorAutomation } from '../directorMigration';
+import { migrateChat } from '../chatMigration';
 import { migrateTranslationDashes } from './translationDashes';
+import { migrateTextOrigins } from './textOrigins';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
@@ -13,6 +15,7 @@ mkdirSync(dirname(DB_PATH), { recursive: true });
 
 const client = new Database(DB_PATH);
 client.pragma('journal_mode = WAL');
+client.pragma('busy_timeout = 5000');
 client.pragma('foreign_keys = ON');
 
 client.exec(`
@@ -216,6 +219,36 @@ client.exec(`CREATE TABLE IF NOT EXISTS detection_regions (
 )`);
 client.exec('CREATE INDEX IF NOT EXISTS idx_detection_regions_series ON detection_regions(series_id)');
 client.exec('CREATE INDEX IF NOT EXISTS idx_detection_regions_line ON detection_regions(line_id)');
+// Readings of region crops checked by hand, for training and testing a series font reader
+// (see readerGold.ts). They never change the region's saved source. `crop` is where the region
+// sat when it was checked; a moved region falls back to the proofreader's reply.
+client.exec(`CREATE TABLE IF NOT EXISTS reader_gold (
+  line_id TEXT PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE,
+  series_id TEXT NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+  crop TEXT NOT NULL,
+  text TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  verified_by TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL
+)`);
+client.exec('CREATE INDEX IF NOT EXISTS idx_reader_gold_series ON reader_gold(series_id)');
+// Series font reader training runs (see readerTraining.ts). One runs at a time.
+client.exec(`CREATE TABLE IF NOT EXISTS reader_trainings (
+  id TEXT PRIMARY KEY,
+  series_id TEXT NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+  state TEXT NOT NULL,
+  options TEXT NOT NULL DEFAULT '{}',
+  progress TEXT NOT NULL DEFAULT '{}',
+  log TEXT NOT NULL DEFAULT '[]',
+  report TEXT NOT NULL DEFAULT '{}',
+  reader_id TEXT,
+  error TEXT,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+)`);
+client.exec('CREATE INDEX IF NOT EXISTS idx_reader_trainings_series ON reader_trainings(series_id, created_at)');
 
 if (!episodeCols.some((c) => c.name === 'glossary')) {
 	client.exec("ALTER TABLE episodes ADD COLUMN glossary TEXT NOT NULL DEFAULT '[]'");
@@ -241,6 +274,8 @@ migrateSeriesReadingPreferences(client);
 migrateDirector(client);
 migrateDirectorAutomation(client);
 migrateAutoPageNumbers(client);
+migrateTextOrigins(client);
+migrateChat(client);
 
 export const db = drizzle(client, { schema });
 export { client as sqlite };

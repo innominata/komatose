@@ -240,3 +240,18 @@ test('Region AI settings and translation picker use the catalog field helper', (
 	assert.match(settings, /lockEngineList/);
 	assert.doesNotMatch(settings, /textEngines/);
 });
+
+test('translation choices mark specialists for another source language unavailable', async () => {
+  const { forSourceLanguage } = await import('../src/lib/regionAi');
+  const options = [
+    { id: 'sugoi-v4-ja-en', label: 'Sugoi', available: true },
+    { id: 'hy-mt2-7b-q4', label: 'Hy-MT 7B', available: true },
+    { id: 'imsbee-ko-en-translator', label: 'Imsbee', available: true },
+    { id: 'deepseek-flash', label: 'DeepSeek', available: true },
+  ];
+  const korean = forSourceLanguage(options, 'korean');
+  assert.deepEqual(korean.map((o) => o.available), [false, true, true, true]);
+  assert.match(korean[0].reason!, /Translates Japanese only; this series is Korean/);
+  assert.deepEqual(forSourceLanguage(options, 'japanese').map((o) => o.available), [true, true, false, true]);
+  assert.equal(forSourceLanguage(options, null), options);
+});

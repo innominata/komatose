@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy, untrack } from 'svelte';
   import { renderSafeMarkdown } from '$lib/safeMarkdown';
   import { pageProofreadCall, unwrapProofreadCritique, type PageProofreadJob, type ProofreadFollowUpImage } from '$lib/pageProofread';
 
@@ -92,12 +93,16 @@
     followError = '';
     if (continued) return;
     prompt = '';
-    for (const item of pasted) URL.revokeObjectURL(item.preview);
+    for (const item of untrack(() => pasted)) URL.revokeObjectURL(item.preview);
     pasted = [];
   });
 
+  onDestroy(() => {
+    for (const item of pasted) URL.revokeObjectURL(item.preview);
+  });
+
   function renderCritique(text: string) {
-    const body = unwrapProofreadCritique(text);
+    const body = job?.payload?.method === 'localize' ? text : unwrapProofreadCritique(text);
     if (!body.trim()) return '';
     return renderSafeMarkdown(body, { breaks: true });
   }
@@ -226,9 +231,10 @@
 <div bind:this={windowEl} class="hud-dialog-controls page-proofread-window" role="dialog" aria-labelledby="page-proofread-title" style:left={`${x}px`} style:top={`${y}px`} style:width={width ? `${width}px` : undefined} style:height={height ? `${height}px` : undefined}>
   <header role="toolbar" tabindex="0" aria-label="Move proofreader window" onpointerdown={startDrag} onpointermove={moveDrag} onpointerup={stopDrag} onpointercancel={stopDrag}>
     <div>
-      <h2 id="page-proofread-title">{followUp ? 'Proofreader follow-up' : pageProofreadCall(job ?? { id: '', kind: '', state: '' }) === 'Raw' ? 'Proofread Raw' : 'Page proofreader'}</h2>
+      <h2 id="page-proofread-title">{followUp ? 'Proofreader follow-up' : job?.payload?.method === 'localize' ? 'Localize Raw' : pageProofreadCall(job ?? { id: '', kind: '', state: '' }) === 'Raw' ? 'Proofread Raw' : 'Page proofreader'}</h2>
       <p>{job?.progress?.snapshot?.pageLabel ?? 'Page'} · {engineLabel} / {modelLabel}</p>
     </div>
+    {#if job?.payload?.method === 'localize' && job.payload.conversationId}<a href={`/chat?conversation=${job.payload.conversationId}`} target="_blank" rel="noreferrer">Open chat</a>{/if}
     <button type="button" aria-label="Close proofreader" onclick={onclose}>Close</button>
   </header>
   <div class="report-scroll">
@@ -258,6 +264,9 @@
         <summary>Images submitted · {new Date(job.progress.snapshot.capturedAt).toLocaleString()}</summary>
         <div class="submitted-images">
           <figure><figcaption>Raw source</figcaption><a href={asset(job.progress.snapshot.raw)} target="_blank" rel="noreferrer"><img src={asset(job.progress.snapshot.raw)} alt="Raw page submitted to the proofreader" /></a></figure>
+          {#each job.progress.snapshot.regionCrops ?? [] as crop, i}
+            <figure><figcaption>Region crop {i + 1} · 2×</figcaption><a href={asset(crop.hash)} target="_blank" rel="noreferrer"><img src={asset(crop.hash)} alt={`Enhanced raw region crop ${i + 1}`} /></a></figure>
+          {/each}
           {#if job.progress.snapshot.typeset}
             <figure><figcaption>Working typeset version</figcaption><a href={asset(job.progress.snapshot.typeset)} target="_blank" rel="noreferrer"><img src={asset(job.progress.snapshot.typeset)} alt="Typeset page submitted to the proofreader" /></a></figure>
           {/if}

@@ -21,6 +21,7 @@ import { readFile } from 'node:fs/promises';
 import { origImagePath } from '$lib/server/storage';
 import type { RequestHandler } from './$types';
 import { creditRole, isCreditKind } from '$lib/credits';
+import { startUploadProcessing } from '$lib/server/uploadProcessing';
 
 export const POST: RequestHandler = async ({ locals, params, request }) => {
 	try {
@@ -119,6 +120,8 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
 			await db.update(images).set({ sortOrder: img.sortOrder + incoming.length }).where(eq(images.id, img.id));
 		}
 		const created = [];
+		/** Pages from image files, not Photoshop documents. */
+		const plain: string[] = [];
 		for (let p = 0; p < incoming.length; p++) {
 			const upload = incoming[p];
 			const saved = await saveImageFile({
@@ -148,6 +151,7 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
 			created.push(image);
 			broadcast(episode.id, { type: 'image:upsert', image });
 			const psd = upload.psd;
+			if (!psd) plain.push(image.id);
 			if (psd) {
 				// The raw page is prepared first; the PSD's artwork and text go on top of it.
 				await preparePage(series, episode, image);
@@ -164,6 +168,9 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
 			}
 			await ensurePageThumbnail(series, episode, image);
 		}
+		// The series may slice new pages to its page size and upscale them. Photoshop pages
+		// arrive finished, with their own artwork and text.
+		const processing = startUploadProcessing({ series, episode, user }, plain);
 		const imports = getDoc<{ uploads: {hash:string;originalName:string}[] }>(`uploads:${episode.id}`, {uploads:[]});
 		putDoc(episode.id,imports.id,{uploads:[...imports.data.uploads,...uploadHashes]},imports.revision);
 		const next = await listImages(episode.id);
@@ -179,7 +186,7 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
 			payload: { count: created.length, slices: files.length }
 		});
 		broadcast(episode.id, { type: 'activity', entry });
-		return json({ images: created, all: next, warnings });
+		return json({ images: created, all: next, warnings, processingJobId: processing?.jobId, processing: processing?.summary });
 	} catch (e) {
 		return fail(statusOf(e), messageOf(e));
 	}

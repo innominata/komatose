@@ -1,3 +1,4 @@
+import { fitMessageImages } from './imageLimits';
 import { defaultLocalConnection } from './modelConnection';
 import { normalizeTranslation } from "../translationText";
 import { assertGeneralModel, translationModel } from '../translationModels';
@@ -448,6 +449,8 @@ export async function chatCompletions(
 	}
 ): Promise<string> {
 	assertGeneralModel(opts.model);
+	// Tall webtoon pages exceed what vision APIs accept.
+	messages = await fitMessageImages(messages);
 	if (opts.looseSchema && opts.schema) {
 		messages = withSchemaInstructions(messages, opts.schema);
 		opts = { ...opts, schema: { type: 'json_object' } };

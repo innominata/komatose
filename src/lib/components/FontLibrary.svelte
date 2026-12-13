@@ -22,6 +22,7 @@
     sharedLibrary = false,
     emptyText = "No fonts yet.",
     uploadAction,
+    trainHref,
   }: {
     fonts: FontAsset[];
     base: string;
@@ -31,6 +32,8 @@
     emptyText?: string;
     /** Form action that accepts `font` files and a `category`; shows the Add fonts control when set. */
     uploadAction?: string;
+    /** Series font readers page; shows a Train reader link on each font when set. */
+    trainHref?: string;
   } = $props();
 
   type GlyphData = {
@@ -424,6 +427,9 @@
                   >
                     {#each FONT_CATEGORIES as c}<option value={c.id}>{c.label}</option>{/each}
                   </select>
+                {/if}
+                {#if trainHref}
+                  <a class="fl-icon" href={`${trainHref}?font=${encodeURIComponent(font.id)}`} title="Train a reader for this font" aria-label={`Train a reader for ${font.familyName} ${font.subfamilyName}`}><i class="bi bi-mortarboard" aria-hidden="true"></i></a>
                 {/if}
                 <button class="fl-icon" type="button" title="Inspect glyphs" aria-label={`Inspect ${font.familyName} ${font.subfamilyName}`} onclick={() => inspect(font)}><i class="bi bi-grid-3x3-gap" aria-hidden="true"></i></button>
                 <a class="fl-icon" href={fileUrl(font)} download={font.filename} title={`Download ${font.filename}`} aria-label={`Download ${font.familyName} ${font.subfamilyName}`}><i class="bi bi-download" aria-hidden="true"></i></a>

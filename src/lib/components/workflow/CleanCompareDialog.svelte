@@ -54,10 +54,15 @@
   let applying = $state(false);
   let dialog = $state<HTMLDialogElement>();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
 
   $effect(() => {
-    dialog?.showModal();
-    return () => clearTimeout(timer);
+    disposed = false;
+    if (dialog && !dialog.open) dialog.showModal();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
   });
 
   /** The same crop the server compares: the region plus a quarter of its size, at least 32 px. */
@@ -86,17 +91,19 @@
   }
 
   async function poll() {
-    if (!jobId) return;
+    if (!jobId || disposed) return;
     try {
       const res = await fetch(`${apiBase}/workflow?compare=${encodeURIComponent(jobId)}`);
+      if (disposed) return;
       const data = (await res.json()) as Progress;
+      if (disposed) return;
       if (!res.ok) throw new Error((data as { error?: string }).error || "Comparison not found");
       progress = data;
       if (!pick) pick = data.results?.find((r) => r.asset)?.method ?? "";
       if (data.state === "running" || data.state === "queued") timer = setTimeout(poll, 1500);
       else if (data.state === "failed") error = data.error || "The comparison failed";
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      if (!disposed) error = e instanceof Error ? e.message : String(e);
     }
   }
 

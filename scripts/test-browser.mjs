@@ -36,6 +36,20 @@ const model = createHttpServer(async (req, res) => {
   let body = "";
   for await (const chunk of req) body += chunk;
   const payload = JSON.parse(body);
+  if (payload.stream && String(payload.messages?.[0]?.content || '').startsWith('You are a scanlation localizer')) {
+    res.setHeader('content-type', 'text/event-stream');
+    const prompt = payload.messages.at(-1)?.content;
+    const compact = typeof prompt === 'string' && prompt.includes('restarting');
+    const reply = compact ? `Handoff: Keep Mina casual. We localized Chapter 1. Summarized by ${payload.model}.` : 'ここで待って。 | Hang tight here.\nMina keeps her casual voice.';
+    if (!compact) {
+      const split = reply.indexOf('Hang') + 4;
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'Reading the page…' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply.slice(0, split) } }] })}\n\n`);
+      await new Promise(resolve => setTimeout(resolve, 2500));
+      return res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: reply.slice(split) } }] })}\n\ndata: [DONE]\n\n`);
+    }
+    return res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\ndata: [DONE]\n\n`);
+  }
   if (payload.messages?.[0]?.content?.startsWith('You are a Japanese/Korean scanlation proofreader')) {
     const content = payload.messages[1]?.content;
     const images = Array.isArray(content) ? content.filter(part => part.type === 'image_url').length : 0;
@@ -97,6 +111,21 @@ await run(["--import", "tsx", "--eval", `
   const { MODEL_TASK_IDS } = await import("./src/lib/modelTasks.ts");
   for (const id of ["qwen3.8-27b-q4", "grok-4.6", "grok-4.5", "gpt-5.4", "composer-2.5"]) await fixturePasses(id, MODEL_TASK_IDS);
 `], fixtureEnv);
+if (process.argv[2]?.includes('localize')) await run(["--import", "tsx", "--eval", `
+  const { createLocalHttpRow, saveCapabilityResults } = await import("./src/lib/server/modelRegistryStore.ts");
+  const row = createLocalHttpRow({ name: "Localization fixture", slug: "localize-browser-fixture" });
+  saveCapabilityResults(row.id, ["conversation", "imageUnderstanding"].map(capability => ({ capability, operation: capability, ok: true, outcome: "passed", fingerprint: "fixture", at: Date.now() })));
+  const summary = createLocalHttpRow({ name: "Summary fixture", slug: "summary-browser-fixture" });
+  saveCapabilityResults(summary.id, [{ capability: "conversation", operation: "conversation", ok: true, outcome: "passed", fingerprint: "fixture", at: Date.now() }]);
+`], fixtureEnv);
+if (process.argv[2]?.includes('localize')) {
+  fixtureEnv.SCAN_WORKFLOW_PYTHON = (await run(["--import", "tsx", "--eval", `
+    const { localMaskFixture } = await import("./tests/local-ocr-fixture.ts");
+    const fixture = await localMaskFixture({ upscale: true });
+    process.stdout.write(fixture.python);
+  `], fixtureEnv)).trim();
+  fixtureEnv.SCAN_GPU_MODE = 'cpu';
+}
 const log = createWriteStream(join(root, "server.log"));
 const dev = spawn(
   process.execPath,
@@ -112,6 +141,7 @@ const dev = spawn(
   {
     env: {
       ...process.env,
+      ...(fixtureEnv.SCAN_WORKFLOW_PYTHON ? { SCAN_WORKFLOW_PYTHON: fixtureEnv.SCAN_WORKFLOW_PYTHON, SCAN_GPU_MODE: fixtureEnv.SCAN_GPU_MODE } : {}),
       SCAN_ROOT: root,
       SCAN_DATA_DIR: join(root, "data"),
       DATABASE_URL: join(root, "data/scan.db"),

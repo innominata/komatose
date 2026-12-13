@@ -1,6 +1,6 @@
 import { pageStepStamp, type PageData, type PageStep, type RegionData } from "../workflow";
 import { sqlite } from "./db";
-import { unlinkAssetFiles, unreferencedAssets } from "./exportRetention";
+import { scheduleAssetCollection } from './assetGc';
 import { broadcast } from "./realtime";
 import { getDoc, putDoc, WorkflowError } from "./workflowStore";
 
@@ -23,7 +23,7 @@ export function forgetPageHistory(episodeId: string, imageId: string, step: stri
   const removed = sqlite.transaction(() =>
     clearPageStep(episodeId, imageId, step as PageHistoryStep, hashes, true),
   )();
-  unlinkAssetFiles(unreferencedAssets(sqlite, hashes));
+  scheduleAssetCollection();
   broadcast(episodeId, { type: "workflow:changed", id: `page:${imageId}`, revision: 0 });
   return { ok: true, removed };
 }

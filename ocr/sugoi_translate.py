@@ -4,7 +4,8 @@ import argparse
 import json
 import os
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 from pathlib import Path
 
 
@@ -79,6 +80,8 @@ def main():
         )
         return target_spm.decode(result[0].hypotheses[0]).replace("<unk>", "").strip()
 
+    infer_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *rest):
             sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % rest))
@@ -118,7 +121,8 @@ def main():
                 if not source:
                     self.reply(400, {"error": "required: text"})
                     return
-                translation = translate_text(source)
+                with infer_lock:
+                    translation = translate_text(source)
                 if self.path in ("/translate", "/v1/chat/completions"):
                     self.reply(200, {
                         "translation": translation,
@@ -130,7 +134,7 @@ def main():
                 self.reply(500, {"error": str(error)})
 
     print(f"Sugoi v4 ja→en ready on {device}", flush=True)
-    HTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
 
 
 if __name__ == "__main__":

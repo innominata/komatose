@@ -15,7 +15,15 @@ export type TranslationModel = {
   repository: string;
   aliases: string[];
   languages: readonly OcrLang[];
-  profile: 'cat-translate' | 'hy-manga' | 'hy-mt' | 'ko-en-minrnn' | 'opus-mt-ja-en' | 'shisa' | 'sugoi-ja-en' | 'translategemma';
+  profile: 'cat-translate' | 'hy-manga' | 'hy-mt' | 'kanana' | 'ko-en-minrnn' | 'opus-mt-ja-en' | 'shisa' | 'sugoi-ja-en' | 'translategemma';
+  /** Sampling the publisher recommends for this model, over its profile's. top_k 0 turns it off. */
+  sampling?: { temperature?: number; top_p?: number; top_k?: number; repeat_penalty?: number };
+  /**
+   * A mixture-of-experts model whose expert weights stay in system RAM on a GPU (llama-server
+   * --cpu-moe): far less VRAM, a few active experts per token read from RAM. `<envPrefix>_CPU_MOE=0`
+   * keeps it all on the GPU.
+   */
+  cpuMoe?: boolean;
   runtime?: 'llamacpp' | 'pytorch';
   envPrefix: string;
   weights: TranslationWeights | null;

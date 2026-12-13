@@ -72,17 +72,29 @@ function parseAttrs(raw: string, tag: string): string {
   return out.length ? ` ${out.join(" ")}` : "";
 }
 
+const DROP_WITH_CONTENT = /<(script|style|noscript|template|iframe|object|embed|svg|math)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+const TAG_OR_COMMENT = /<\/?([a-zA-Z][a-zA-Z0-9]*)\b([^<>]*)>|<!--[\s\S]*?-->/g;
+
 /** Restrictive HTML allowlist. Drops event handlers, scripts, and unsafe URLs. */
 export function sanitizeHtml(html: string): string {
   if (!html) return "";
-  return html.replace(/<\/?([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>|<!--[\s\S]*?-->/g, (full, tag: string, attrs: string) => {
-    if (full.startsWith("<!--")) return "";
-    const name = tag.toLowerCase();
-    if (!ALLOWED_TAGS.has(name)) return "";
-    if (full.startsWith("</")) return `</${name}>`;
-    const selfClosing = /\/\s*$/.test(attrs) || name === "br" || name === "hr";
-    return `<${name}${parseAttrs(attrs, name)}${selfClosing ? " />" : ">"}`;
-  });
+  let prev = "";
+  let current = html;
+  // Loop to a fixed point so nested/split tags like `<<b>img onerror=...>` cannot reconstruct.
+  for (let pass = 0; pass < 8 && current !== prev; pass++) {
+    prev = current;
+    current = current
+      .replace(DROP_WITH_CONTENT, "")
+      .replace(TAG_OR_COMMENT, (full, tag: string, attrs: string) => {
+        if (full.startsWith("<!--")) return "";
+        const name = tag.toLowerCase();
+        if (!ALLOWED_TAGS.has(name)) return "";
+        if (full.startsWith("</")) return `</${name}>`;
+        const selfClosing = /\/\s*$/.test(attrs) || name === "br" || name === "hr";
+        return `<${name}${parseAttrs(attrs, name)}${selfClosing ? " />" : ">"}`;
+      });
+  }
+  return current;
 }
 
 export function renderSafeMarkdown(

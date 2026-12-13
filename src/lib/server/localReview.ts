@@ -7,14 +7,15 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { LOCAL_REVIEW_MODELS, localReviewModel, type LocalReviewModelId } from '../localReviewModels';
+import { LOCAL_REVIEW_MODELS, isFontReaderId, localReviewModel, type FontReaderId, type LocalReviewModelId, type ReviewModelId } from '../localReviewModels';
+import { FONT_READER_FILES, fontReader, listFontReaders } from './fontReaders';
 import type { OcrLang } from '../types';
 import {
   hipVisibleDevices, hipWorkerEnv, komatoseGpuEnabled, llamaServerBin, llmListenPort,
   mmprojDeviceEnv, reviewListenPort, reviewVulkanDevice, vulkanLlamaEnv,
 } from './gpuMode';
 import {
-  clearSavedToken, occupantOnPort, readSavedToken, reviewServiceVerdict, writeSavedToken,
+  clearSavedToken, occupantOnPort, processHoldsGpu, readSavedToken, reviewServiceVerdict, writeSavedToken,
   type PortOccupant,
 } from './residentInference';
 import { DATA_DIR, ROOT } from './paths';
@@ -28,7 +29,7 @@ import { modelHttpConfig } from './modelConnection';
 type Service = { child: ChildProcess; url: string; token: string; ready: Promise<void>; adopted?: boolean; runtimePath?: string };
 export type ReviewServerState = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
 export type ReviewServerStatus = {
-  id: LocalReviewModelId;
+  id: ReviewModelId;
   label: string;
   installed: boolean;
   state: ReviewServerState;
@@ -49,20 +50,25 @@ type State = {
   idle?: NodeJS.Timeout;
   cleanupRegistered?: boolean;
   activeRuns: number;
+  /** Reviews queued or running. An idle unload waits until this is zero. */
+  pending: number;
   starting: Map<string, Promise<Service>>;
   lifecycle: Map<string, Lifecycle>;
 };
 const global = globalThis as typeof globalThis & { __scanLocalReview?: State };
 const state: State = global.__scanLocalReview ??= {
-  services: new Map(), queue: Promise.resolve(), activeRuns: 0, starting: new Map(), lifecycle: new Map(),
+  services: new Map(), queue: Promise.resolve(), activeRuns: 0, pending: 0, starting: new Map(), lifecycle: new Map(),
 };
 state.activeRuns ??= 0;
+state.pending ??= 0;
+/** How long a review server stays loaded after its last use. */
+const IDLE_UNLOAD_MS = 5 * 60_000;
 state.starting ??= new Map();
 state.lifecycle ??= new Map();
 const root = () => process.env.SCAN_ROOT || ROOT;
 const modelDir = () => process.env.SCAN_REVIEW_MODELS_DIR || join(DATA_DIR, 'models/review');
 const python = () => process.env.SCAN_REVIEW_PYTHON || join(root(), '.venv-review/bin/python');
-const pythonForReview = (id: LocalReviewModelId) => id === 'pp-ocrv5-korean'
+const pythonForReview = (id: ReviewModelId) => id === 'pp-ocrv5-korean'
   ? process.env.PADDLEOCR_PYTHON || join(root(), '.venv-ocr/bin/python') : python();
 const llama = () => process.env.SCAN_REVIEW_LLAMA_SERVER || llamaServerBin() || join(homedir(), 'llama.cpp/build-vulkan/bin/llama-server');
 // A plain object keeps keyof equal to the python ids; the annotation would widen it to
@@ -83,14 +89,30 @@ const files: Record<LocalReviewModelId, string[]> = {
   'paddleocr-vl-1.6': ['PaddleOCR-VL-1.6-GGUF.gguf', 'PaddleOCR-VL-1.6-GGUF-mmproj.gguf', 'chat_template.jinja'],
   'qwen3-vl-8b': ['Qwen3-VL-8B-Instruct-Q8_0.gguf', 'mmproj-F16.gguf'],
 };
-const pythonReviewModel = (id: LocalReviewModelId) => id in PYTHON_REVIEW_SCRIPTS;
+const pythonReviewModel = (id: ReviewModelId) => id in PYTHON_REVIEW_SCRIPTS || isFontReaderId(id);
 /** The python review script for an id, if that id runs through python rather than llama. */
-const pythonReviewScript = (id: LocalReviewModelId): string | undefined =>
-  id in PYTHON_REVIEW_SCRIPTS ? PYTHON_REVIEW_SCRIPTS[id as keyof typeof PYTHON_REVIEW_SCRIPTS] : undefined;
-export type TranscriptionModelId = Exclude<LocalReviewModelId, 'qwen3-vl-8b'>;
+const pythonReviewScript = (id: ReviewModelId): string | undefined =>
+  isFontReaderId(id) ? 'hayai_review.py'
+    : id in PYTHON_REVIEW_SCRIPTS ? PYTHON_REVIEW_SCRIPTS[id as keyof typeof PYTHON_REVIEW_SCRIPTS] : undefined;
+/** Weight files a model needs; font readers are Nova checkpoints. */
+const reviewFiles = (id: ReviewModelId) => isFontReaderId(id) ? FONT_READER_FILES : files[id];
+type ReviewModelEntry = { id: ReviewModelId; label: string; transcriptionOnly: boolean };
+const fontReaderEntry = (reader: { id: FontReaderId; label: string }): ReviewModelEntry =>
+  ({ id: reader.id, label: reader.label, transcriptionOnly: true });
+/** A static review model or a trained font reader. */
+function reviewModel(id: string): ReviewModelEntry | undefined {
+  const known = localReviewModel(id);
+  if (known) return known;
+  const reader = fontReader(id);
+  return reader ? fontReaderEntry(reader) : undefined;
+}
+function reviewModels(): ReviewModelEntry[] {
+  return [...LOCAL_REVIEW_MODELS, ...listFontReaders().map(fontReaderEntry)];
+}
+export type TranscriptionModelId = Exclude<LocalReviewModelId, 'qwen3-vl-8b'> | FontReaderId;
 const failure = (message: string, status = 409) => Object.assign(new Error(message), { status });
 
-export function installedLocalReviewModels() {
+function installedStaticReviewModels(): ReviewModelEntry[] {
   try {
     const installed = JSON.parse(readFileSync(join(modelDir(), 'installed.json'), 'utf8'));
     return LOCAL_REVIEW_MODELS.filter(model => installed[model.id] &&
@@ -98,6 +120,13 @@ export function installedLocalReviewModels() {
       files[model.id].every(file => existsSync(join(modelDir(), model.id, file))))
       .map(model => reviewResolved(model.id).kind === 'gpu' ? { ...model, label: `${model.label} · GPU` } : model);
   } catch { return []; }
+}
+
+/** Static readers from installed.json, then trained font readers (their folder is the install). */
+export function installedLocalReviewModels(): ReviewModelEntry[] {
+  const readers = existsSync(python()) ? listFontReaders().map(fontReaderEntry)
+    .map(model => reviewResolved(model.id).kind === 'gpu' ? { ...model, label: `${model.label} · GPU` } : model) : [];
+  return [...installedStaticReviewModels(), ...readers];
 }
 
 function lifecycle(id: string): Lifecycle {
@@ -113,22 +142,22 @@ function lifecycle(id: string): Lifecycle {
  * Where a review server runs: its saved choice, with Auto resolved against the GPUs
  * present now. Komatose GPU mode keeps its pinned cards as the Auto answer.
  */
-export function reviewResolved(id: LocalReviewModelId): ResolvedDevice {
+export function reviewResolved(id: ReviewModelId): ResolvedDevice {
   if (id === 'pp-ocrv5-korean') return { kind: 'cpu', label: 'CPU', reason: 'PaddlePaddle recognizer runs on CPU, including AMD systems' };
-  const need = estimateNeedMiB(files[id].map(file => join(modelDir(), id, file)), pythonReviewModel(id) ? 1536 : 768);
+  const need = estimateNeedMiB(reviewFiles(id).map(file => join(modelDir(), id, file)), pythonReviewModel(id) ? 1536 : 768);
   const pinned = komatoseGpuEnabled();
   if (pythonReviewModel(id))
     return resolveDevice('torch', devicePref(id), need, { env: 'env-review', legacy: pinned ? hipVisibleDevices() : undefined });
   return resolveDevice('llama', devicePref(id), need, { legacy: pinned ? reviewVulkanDevice() : undefined });
 }
 
-function reviewDevice(id: LocalReviewModelId) {
+function reviewDevice(id: ReviewModelId) {
   const device = reviewResolved(id);
   return device.kind === 'gpu' ? device.label : 'CPU';
 }
 
-function occupiedMessage(id: LocalReviewModelId, occ: PortOccupant, port: number) {
-  const want = localReviewModel(id)!;
+function occupiedMessage(id: ReviewModelId, occ: PortOccupant, port: number) {
+  const want = reviewModel(id) ?? { label: id };
   const who = occ.alias || 'another process';
   const hint = occ.alias && occ.alias !== id
     ? ` Stop ${who} on Admin → Setup or move it to port ${llmListenPort()} (SCAN_LLM_PORT).`
@@ -149,18 +178,25 @@ export function stopLocalReviewModels() {
 }
 /** Called after runtime requests drain. External resident services are not ours to retire. */
 export async function retirePythonReviewWorkers(runtime: 'env-review' | 'env-ocr' = 'env-review') {
-  const ids = Object.keys(PYTHON_REVIEW_SCRIPTS).filter(id => (id === 'pp-ocrv5-korean') === (runtime === 'env-ocr')) as LocalReviewModelId[];
+  const ids = pythonReviewIds().filter(id => (id === 'pp-ocrv5-korean') === (runtime === 'env-ocr'));
   if (ids.some(id => state.services.get(id)?.adopted)) throw failure('Stop the externally owned Python review server before upgrading its runtime');
   await Promise.all(ids.map(id => terminateOwned(id)));
 }
+/** Python review ids, including font readers this process has started. */
+function pythonReviewIds(): ReviewModelId[] {
+  const readers = [...state.services.keys()].filter(isFontReaderId);
+  return [...Object.keys(PYTHON_REVIEW_SCRIPTS) as LocalReviewModelId[], ...readers];
+}
 function stopPythonReview() {
-  for (const id of Object.keys(PYTHON_REVIEW_SCRIPTS) as LocalReviewModelId[]) {
+  for (const id of pythonReviewIds()) {
     const service = state.services.get(id);
     if (!service || service.adopted) continue;
     service.child.kill('SIGTERM');
     state.services.delete(id);
   }
 }
+// A server left loaded by an earlier run of the app is unloaded once it has sat idle.
+if (!state.idle) armIdleUnload();
 // CPU children belong to the app. GPU llama-server/Hayai stay loaded across Svelte rebuilds.
 if (!state.cleanupRegistered) {
   state.cleanupRegistered = true;
@@ -205,7 +241,7 @@ function llamaArgs(id: LlamaReviewModelId, dir: string, port: number, token: str
   return [...common, '--device', 'none', '-ngl', '0', '--no-mmproj-offload', '-fit', 'off', '-np', '1'];
 }
 
-function childEnv(id: LocalReviewModelId): NodeJS.ProcessEnv {
+function childEnv(id: ReviewModelId): NodeJS.ProcessEnv {
   const threads = String(Math.max(1, Math.min(32, Number(process.env.SCAN_REVIEW_THREADS) || 8)));
   const base: NodeJS.ProcessEnv = {
     ...process.env,
@@ -225,16 +261,16 @@ function bindUrl(port: number) {
   return `http://127.0.0.1:${port}`;
 }
 
-async function verdictFor(id: LocalReviewModelId, url: string, token: string, abort: AbortSignal) {
+async function verdictFor(id: ReviewModelId, url: string, token: string, abort: AbortSignal) {
   return reviewServiceVerdict(id, url, token, abort);
 }
 
-async function liveReady(id: LocalReviewModelId, url: string, token: string, abort: AbortSignal) {
+async function liveReady(id: ReviewModelId, url: string, token: string, abort: AbortSignal) {
   const result = await verdictFor(id, url, token, abort);
   return result.verdict === 'ready' || result.verdict === 'loading';
 }
 
-async function adoptResident(id: LocalReviewModelId, abort: AbortSignal): Promise<Service | undefined> {
+async function adoptResident(id: ReviewModelId, abort: AbortSignal): Promise<Service | undefined> {
   if (!komatoseGpuEnabled()) return;
   const port = reviewListenPort(id);
   const occ = occupantOnPort(port);
@@ -276,7 +312,7 @@ async function adoptResident(id: LocalReviewModelId, abort: AbortSignal): Promis
  * a launch, its llama-server is the one copy of the weights and the review path
  * rides it instead of starting a second server of its own.
  */
-function managedReviewHost(id: LocalReviewModelId): ModelRow | undefined {
+function managedReviewHost(id: ReviewModelId): ModelRow | undefined {
   try {
     return listRegistryRows().find(
       (row) => Boolean(row.managedLaunch) && (row.slug === id || row.id === id),
@@ -284,8 +320,8 @@ function managedReviewHost(id: LocalReviewModelId): ModelRow | undefined {
   } catch { return undefined; }
 }
 
-function managedHostStatus(id: LocalReviewModelId, host: ModelRow): ReviewServerStatus {
-  const model = localReviewModel(id)!;
+function managedHostStatus(id: ReviewModelId, host: ModelRow): ReviewServerStatus {
+  const model = reviewModel(id)!;
   const status = managedModelStatus(findRegistryRow(host.id) || host);
   return {
     id,
@@ -302,7 +338,7 @@ function managedHostStatus(id: LocalReviewModelId, host: ModelRow): ReviewServer
   };
 }
 
-async function managedHostService(id: LocalReviewModelId, host: ModelRow, abort: AbortSignal): Promise<Service> {
+async function managedHostService(id: ReviewModelId, host: ModelRow, abort: AbortSignal): Promise<Service> {
   abort.throwIfAborted();
   operateManagedModel(host.id, 'start', abort, false);
   await waitManagedOperation(host.id);
@@ -315,7 +351,7 @@ async function managedHostService(id: LocalReviewModelId, host: ModelRow, abort:
   return { child: adoptedChild(), url: bindUrl(status.port), token: cfg?.apiKey || '', ready: Promise.resolve(), adopted: true };
 }
 
-async function startService(id: LocalReviewModelId, abort: AbortSignal): Promise<Service> {
+async function startService(id: ReviewModelId, abort: AbortSignal): Promise<Service> {
   if (!installedLocalReviewModels().some(model => model.id === id))
     throw new Error(`${id} is not installed. Run scripts/install-review-models.py with the review Python environment.`);
   let existing = state.services.get(id);
@@ -362,7 +398,7 @@ async function startService(id: LocalReviewModelId, abort: AbortSignal): Promise
   const args = script
     ? [join(root(), 'ocr', script), '--model-dir', dir, '--port', String(port), '--token', token, '--threads', threads,
       '--device', device.kind === 'gpu' ? 'cuda' : 'cpu',
-      ...(id.startsWith('hayai-ocr-') ? ['--model-id', id] : [])]
+      ...(id.startsWith('hayai-ocr-') ? ['--model-id', id] : isFontReaderId(id) ? ['--model-id', id, '--arch', 'nova'] : [])]
     : llamaArgs(id as LlamaReviewModelId, dir, port, token, threads, device);
   const logs = join(root(), 'data/logs');
   mkdirSync(logs, { recursive: true });
@@ -407,18 +443,25 @@ async function startService(id: LocalReviewModelId, abort: AbortSignal): Promise
   return instance;
 }
 
-async function service(id: LocalReviewModelId, abort: AbortSignal): Promise<Service> {
-  const pending = state.starting.get(id);
-  if (pending) return pending;
-  const run = startService(id, abort).finally(() => {
-    if (state.starting.get(id) === run) state.starting.delete(id);
+async function service(id: ReviewModelId, abort: AbortSignal): Promise<Service> {
+  abort.throwIfAborted();
+  let run = state.starting.get(id);
+  if (!run) {
+    // Decouple service startup from the first waiter's abort so other callers can still finish.
+    run = startService(id, new AbortController().signal).finally(() => {
+      if (state.starting.get(id) === run) state.starting.delete(id);
+    });
+    state.starting.set(id, run);
+  }
+  return await new Promise<Service>((resolve, reject) => {
+    const cancel = () => reject(abort.reason ?? new Error('Cancelled'));
+    abort.addEventListener('abort', cancel, { once: true });
+    run.then(resolve, reject).finally(() => abort.removeEventListener('abort', cancel));
   });
-  state.starting.set(id, run);
-  return run;
 }
 
 /** Transport binding for the bundled resident API adapter. */
-export async function localReviewHttpConfig(id: LocalReviewModelId, abort: AbortSignal) {
+export async function localReviewHttpConfig(id: ReviewModelId, abort: AbortSignal) {
   const host = await service(id, abort);
   return { baseUrl: `${host.url}/v1`, apiKey: host.token, model: id,
     profile: 'llamacpp' as const, rowId: id };
@@ -427,7 +470,7 @@ export async function localReviewHttpConfig(id: LocalReviewModelId, abort: Abort
 export type LocalMessage = { role: 'system' | 'user'; content: string | Array<
   { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }> };
 
-async function request(id: LocalReviewModelId, path: string, body: unknown, abort: AbortSignal) {
+async function request(id: ReviewModelId, path: string, body: unknown, abort: AbortSignal) {
   let lastAuthError = '';
   for (let attempt = 0; attempt < 2; attempt++) {
     const host = await service(id, abort);
@@ -488,11 +531,18 @@ export function paddleOcrPrompt(lang?: OcrLang) {
 }
 
 export async function localTranscription(id: TranscriptionModelId, crop: Buffer, abort: AbortSignal, lang?: OcrLang) {
+  return (await localTranscriptionReading(id, crop, abort, lang)).source;
+}
+
+/** A reading, and for a calibrated font reader whether it is sure of it (`sure`). */
+export async function localTranscriptionReading(id: TranscriptionModelId, crop: Buffer, abort: AbortSignal,
+  lang?: OcrLang): Promise<{ source: string; sure?: boolean; confidence?: number }> {
   if (id === 'pp-ocrv5-korean' && lang && lang !== 'korean') throw failure('PP-OCRv5 Korean supports Korean chapters only', 400);
-  if (id === 'paddleocr-vl-1.6') return localChat(id, [imageMessage(crop, paddleOcrPrompt(lang))], abort, undefined, 1024);
+  if (id === 'paddleocr-vl-1.6') return { source: await localChat(id, [imageMessage(crop, paddleOcrPrompt(lang))], abort, undefined, 1024) };
   const result = await withPythonRuntime(id === 'pp-ocrv5-korean' ? 'env-ocr' : 'env-review', () => request(id, '/ocr', { image: crop.toString('base64'), language: lang }, abort));
   if (typeof result.source !== 'string') throw new Error(`${id} returned no transcription`);
-  return result.source.trim();
+  return { source: result.source.trim(), ...(typeof result.sure === 'boolean' ? { sure: result.sure } : {}),
+    ...(typeof result.confidence === 'number' && Number.isFinite(result.confidence) ? { confidence: result.confidence } : {}) };
 }
 
 export async function warmupLocalReviewModels(abort: AbortSignal = new AbortController().signal) {
@@ -523,6 +573,8 @@ export async function withLocalReview<T>(run: (signal: AbortSignal) => Promise<T
     signal.throwIfAborted();
     return run(signal);
   }
+  state.pending++;
+  clearTimeout(state.idle);
   const queued = state.queue.then(() => withPythonRuntime('env-review', async () => {
     abort?.throwIfAborted();
     clearTimeout(state.idle);
@@ -535,12 +587,11 @@ export async function withLocalReview<T>(run: (signal: AbortSignal) => Promise<T
       throw error;
     } finally {
       state.activeRuns = Math.max(0, state.activeRuns - 1);
-      if (!komatoseGpuEnabled()) {
-        state.idle = setTimeout(stopLocalReviewModels, 5 * 60_000);
-        state.idle.unref();
-      }
     }
-  }));
+  })).finally(() => {
+    state.pending = Math.max(0, state.pending - 1);
+    if (!state.pending) armIdleUnload();
+  });
   state.queue = queued.catch(() => {});
   if (!abort) return queued;
   return new Promise<T>((resolve, reject) => {
@@ -551,7 +602,59 @@ export async function withLocalReview<T>(run: (signal: AbortSignal) => Promise<T
   });
 }
 
-async function terminateOwned(id: LocalReviewModelId) {
+/**
+ * Unload review servers once nothing has used them for a while, so a font reader or OCR
+ * model does not keep its GPU memory while an image editor or chat model needs it.
+ */
+function armIdleUnload() {
+  clearTimeout(state.idle);
+  state.idle = setTimeout(() => { void unloadIdleReviewServers().catch(() => {}); }, IDLE_UNLOAD_MS);
+  state.idle.unref();
+}
+
+/** Review servers this app started or adopted, with their pids. Managed hosts are left to their own lifecycle. */
+function ownedReviewServers(): { id: ReviewModelId; pid?: number }[] {
+  const found = new Map<ReviewModelId, number | undefined>();
+  for (const [id, service] of state.services)
+    if (!service.adopted) found.set(id as ReviewModelId, service.child.pid);
+  if (komatoseGpuEnabled()) {
+    for (const model of reviewModels()) {
+      const occ = occupantOnPort(reviewListenPort(model.id));
+      if (occ?.alias === model.id) found.set(model.id, occ.pid);
+    }
+  }
+  return [...found].filter(([id]) => !managedReviewHost(id)).map(([id, pid]) => ({ id, pid }));
+}
+
+/**
+ * Stop the review servers no review is using; with `gpuOnly`, only those holding a GPU.
+ * Runs in the review queue, so it never stops a server under a running review.
+ * Returns the labels of the servers it stopped. The next review starts them again.
+ */
+export function unloadIdleReviewServers(gpuOnly = false): Promise<string[]> {
+  if (reviewSlot.getStore() || state.pending || state.activeRuns) return Promise.resolve([]);
+  const job = state.queue.then(async () => {
+    const stopped: string[] = [];
+    if (state.pending || state.activeRuns) return stopped;
+    for (const { id, pid } of ownedReviewServers()) {
+      if (state.pending || state.activeRuns) break;
+      if (state.starting.has(id)) continue;
+      const entry = state.lifecycle.get(id);
+      if (entry?.state === 'starting' || entry?.state === 'stopping') continue;
+      if (gpuOnly && !processHoldsGpu(pid)) continue;
+      try {
+        await withPythonRuntime(id === 'pp-ocrv5-korean' ? 'env-ocr' : 'env-review', () => terminateOwned(id));
+        if (entry) { entry.state = 'stopped'; entry.error = undefined; }
+        stopped.push(reviewModel(id)?.label ?? id);
+      } catch { /* left running; the hardware page can still stop it */ }
+    }
+    return stopped;
+  });
+  state.queue = job.catch(() => {});
+  return job;
+}
+
+async function terminateOwned(id: ReviewModelId) {
   const host = managedReviewHost(id);
   if (host) {
     dropService(id);
@@ -582,14 +685,14 @@ async function terminateOwned(id: LocalReviewModelId) {
     try { process.kill(occ.pid, 'SIGKILL'); } catch { /* already gone */ }
     for (let i = 0; i < 30 && occupantOnPort(port)?.pid === occ.pid; i++) await delay(100);
   }
-  if (occupantOnPort(port)?.pid === occ.pid) throw failure(`${localReviewModel(id)!.label} did not stop`);
+  if (occupantOnPort(port)?.pid === occ.pid) throw failure(`${reviewModel(id)?.label ?? id} did not stop`);
   clearSavedToken(id);
 }
 
-async function probeOne(id: LocalReviewModelId): Promise<ReviewServerStatus> {
+async function probeOne(id: ReviewModelId): Promise<ReviewServerStatus> {
   const managedHost = managedReviewHost(id);
   if (managedHost) return managedHostStatus(id, managedHost);
-  const model = localReviewModel(id)!;
+  const model = reviewModel(id) ?? { id, label: id, transcriptionOnly: true };
   const installed = installedLocalReviewModels().some(item => item.id === id);
   const entry = state.lifecycle.get(id);
   const gpu = komatoseGpuEnabled();
@@ -631,12 +734,12 @@ async function probeOne(id: LocalReviewModelId): Promise<ReviewServerStatus> {
 export async function listReviewServerStatuses(): Promise<ReviewServerStatus[]> {
   // Models a managed row hosts appear once, as that managed model.
   return Promise.all(
-    LOCAL_REVIEW_MODELS.filter(model => !managedReviewHost(model.id)).map(model => probeOne(model.id)),
+    reviewModels().filter(model => !managedReviewHost(model.id)).map(model => probeOne(model.id)),
   );
 }
 
 export function operateReviewServer(id: string, action: 'start' | 'stop' | 'restart') {
-  const model = localReviewModel(id);
+  const model = reviewModel(id);
   if (!model) throw failure('Unknown review model', 404);
   const modelId = model.id;
   if (action !== 'stop' && !installedLocalReviewModels().some(item => item.id === modelId))
@@ -666,6 +769,7 @@ export function operateReviewServer(id: string, action: 'start' | 'stop' | 'rest
       if (action !== 'stop') {
         await service(modelId, new AbortController().signal);
         entry.state = 'running';
+        if (!state.pending) armIdleUnload();
       } else entry.state = 'stopped';
     } catch (error) {
       entry.state = 'error';

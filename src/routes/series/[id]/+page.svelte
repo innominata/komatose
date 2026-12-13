@@ -10,6 +10,9 @@
 	let { data, form } = $props();
 	let typeRevision = $state(data.typeRevision);
 	let backingUp = $state(false);
+	let uploadSizing = $state<string>(data.uploadSlice?.sizing ?? '');
+	// A saved settings form keeps showing what was saved: the default enhance empties it.
+	const keepValues = () => async ({ update }: { update: (opts?: { reset?: boolean }) => Promise<void> }) => update({ reset: false });
 
 	function openTypeSettings() {
 		document.querySelector<HTMLButtonElement>('[data-type-settings-trigger]')?.click();
@@ -141,12 +144,13 @@
 								<div class="d-flex flex-column gap-1">
 									<form method="POST" action="?/moveEpisode" use:enhance>
 										<input type="hidden" name="episodeId" value={ep.id} />
-										<input type="hidden" name="dir" value="up" />
+										<!-- Newest chapter is listed first, so moving a row up moves it later in the story. -->
+										<input type="hidden" name="dir" value="down" />
 										<button class="btn-hud-ghost py-0 px-2" type="submit" disabled={i === 0} aria-label="Move up">↑</button>
 									</form>
 									<form method="POST" action="?/moveEpisode" use:enhance>
 										<input type="hidden" name="episodeId" value={ep.id} />
-										<input type="hidden" name="dir" value="down" />
+										<input type="hidden" name="dir" value="up" />
 										<button class="btn-hud-ghost py-0 px-2" type="submit" disabled={i === data.episodes.length - 1} aria-label="Move down">↓</button>
 									</form>
 								</div>
@@ -205,7 +209,7 @@
 		<div class="hud-card mb-3">
 			<div class="hud-kicker mb-2">Series format</div>
 			{#if data.canEdit}
-				<form method="POST" action="?/pageMode" use:enhance class="d-grid gap-2">
+				<form method="POST" action="?/pageMode" use:enhance={keepValues} class="d-grid gap-2">
 					<input type="hidden" name="expectedRevision" value={data.typeRevision} />
 					<label>Page mode<select class="form-control" name="pageMode" value={data.pageMode}>
 						<option value="pages">Pages · manga</option><option value="strip">Strip · webtoon</option>
@@ -213,11 +217,43 @@
 					<button class="btn-hud" type="submit">Save format</button>
 				</form>
 			{:else}<div>{data.pageMode === 'strip' ? 'Strip · webtoon' : 'Pages · manga'}</div>{/if}
+			<div class="hud-kicker mt-3 mb-2">Uploads</div>
+			{#if data.canUpload}
+				<form method="POST" action="?/uploadProcessing" use:enhance={keepValues} class="d-grid gap-2" data-find="series-upload-processing">
+					<input type="hidden" name="expectedRevision" value={data.typeRevision} />
+					<label>Slice new pages to<select class="form-control" name="sizing" bind:value={uploadSizing}>
+						<option value="">Off: one page per file</option>
+						<option value="pages">Normal pages (1.5 × width)</option>
+						<option value="2500">2,500 px</option>
+						<option value="4000">4,000 px</option>
+						<option value="custom">Custom height</option>
+						<option value="strips">Tall strips (16,000 px)</option>
+					</select></label>
+					{#if uploadSizing === 'custom'}
+						<label>Page height (px)<input class="form-control" type="number" name="maxHeight" min="200" max="16000" step="1" value={data.uploadSlice?.maxHeight ?? 2500} required /></label>
+					{/if}
+					<label>Then upscale<select class="form-control" name="upscale" value={data.uploadUpscale ? String(data.uploadUpscale) : ''}>
+						<option value="">Off</option>
+						<option value="1">Clean up only (same size)</option>
+						<option value="2">×2</option>
+						<option value="4">×4</option>
+					</select></label>
+					<p class="small text-secondary mb-0">Applies to image files uploaded from now on, not to pages already in a chapter. Uploaded pages are joined and cut at gaps between panels, as Reslice strips does; a fixed height is the page height after upscaling.</p>
+					<button class="btn-hud" type="submit">Save upload settings</button>
+				</form>
+			{:else}
+				<div>{data.uploadSlice ? `Slice to ${data.uploadSlice.sizing === 'custom' ? `${data.uploadSlice.maxHeight} px` : data.uploadSlice.sizing}` : 'No slicing'} · {data.uploadUpscale ? `upscale ×${data.uploadUpscale}` : 'no upscaling'}</div>
+			{/if}
 		</div>
 		<section class="hud-card mb-3" aria-label="Text detection">
 			<div class="hud-kicker mb-2">Text detection</div>
 			<p class="small text-secondary mb-2">Which detectors the regions you delete or ignore came from, by score and kind, to tune detection for this series.</p>
 			<a class="btn-hud-ghost d-inline-block" href="/series/{data.series.id}/detection" data-find="detection-report-link">Detection report</a>
+		</section>
+		<section class="hud-card mb-3" aria-label="Font readers">
+			<div class="hud-kicker mb-2">Font readers</div>
+			<p class="small text-secondary mb-2">Train a local text reader on this series' lettering font, from the font file and proofread pages, when the standard readers keep misreading it.</p>
+			<a class="btn-hud-ghost d-inline-block" href="/series/{data.series.id}/readers" data-find="font-readers-link">Font readers</a>
 		</section>
 		<div class="hud-card mb-3">
 			<div class="d-flex justify-content-between">
@@ -305,6 +341,7 @@
 		base={`/series/${data.series.id}/fonts`}
 		canManage={data.canManageType}
 		uploadAction="?/uploadFont"
+		trainHref={data.canManageType ? `/series/${data.series.id}/readers` : undefined}
 		emptyText="No fonts yet. Upload one or add shared fonts in Settings."
 	/>
 	<h3 class="h6 mt-4">Type defaults</h3>

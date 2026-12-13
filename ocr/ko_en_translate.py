@@ -5,7 +5,8 @@ import json
 import os
 import re
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 from pathlib import Path
 
 OCR_DIR = Path(__file__).resolve().parent
@@ -177,7 +178,7 @@ def main():
     device = "cpu" if args.device in ("cpu", "none", "") else args.device
     torch.set_num_threads(max(1, args.threads))
     torch.set_num_interop_threads(1)
-    ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
+    ckpt = torch.load(checkpoint, map_location=device, weights_only=True)
     if ckpt.get("arch") == "minrnn":
         model = MinRNNSeq2Seq(MinRNNConfig(**ckpt["config"])).to(device)
     else:
@@ -191,6 +192,8 @@ def main():
             model, tokenizer, device, source,
             greedy_fn=greedy_translate, beam_fn=beam_translate, max_new=args.max_new,
         )
+
+    infer_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *rest):
@@ -231,7 +234,7 @@ def main():
                 if not source:
                     self.reply(400, {"error": "required: text"})
                     return
-                with torch.inference_mode():
+                with infer_lock, torch.inference_mode():
                     translation = translate_text(source)
                 if self.path in ("/translate", "/v1/chat/completions"):
                     self.reply(200, {
@@ -243,7 +246,7 @@ def main():
             except Exception as error:
                 self.reply(500, {"error": str(error)})
 
-    HTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
 
 
 if __name__ == "__main__":

@@ -9,6 +9,8 @@ import {pageEditLocks} from './pageEditLock';
 import {WorkflowError} from './workflowStore';
 import { broadcast } from "./realtime";
 import { directorContext, directorJobLog } from './directorAudit';
+import { REVIEW_JOB_KINDS } from '../jobRetention';
+import { scheduleAssetCollection } from './assetGc';
 
 export type JobRow = {
   id: string;
@@ -282,6 +284,9 @@ function reserveJobModels(jobId: string, payload: unknown) {
 export function createJob(episodeId: string, kind: string, payload: unknown) {
   if(pageEditLocks.has(episodeId)) throw new WorkflowError('Page boundaries are being changed. Start the job after the edit finishes.',409);
   const id = randomUUID();
+  const director = directorContext();
+  if (director && payload && typeof payload === 'object' && !Array.isArray(payload))
+    payload = { ...payload, directorRunId: director.runId };
   reserveJobModels(id, payload);
   try {
   sqlite
@@ -502,16 +507,20 @@ export function listJobs(episodeId: string, scope: "full" | "summary" = "full") 
   });
 }
 
-/** Remove every job for the episode, including running/queued ones (their rows only; work is not aborted). */
+/** Clear non-running job rows except reference reviews. */
 export function clearAllJobs(episodeId: string) {
   const ids = (
-    sqlite.prepare("SELECT id FROM workflow_jobs WHERE episode_id=?").all(episodeId) as { id: string }[]
+    sqlite.prepare(`SELECT id FROM workflow_jobs WHERE episode_id=? AND state != 'running' AND kind NOT IN (${REVIEW_JOB_KINDS.map(() => '?')})`)
+      .all(episodeId, ...REVIEW_JOB_KINDS) as { id: string }[]
   ).map((r) => r.id);
   if (!ids.length) return 0;
   const marks = ids.map(() => "?").join(",");
   for (const id of ids) releaseModelJob(id);
-  sqlite.prepare(`DELETE FROM job_pages WHERE job_id IN (${marks})`).run(...ids);
-  sqlite.prepare(`DELETE FROM workflow_jobs WHERE id IN (${marks})`).run(...ids);
+  sqlite.transaction(() => {
+    sqlite.prepare(`DELETE FROM job_pages WHERE job_id IN (${marks})`).run(...ids);
+    sqlite.prepare(`DELETE FROM workflow_jobs WHERE id IN (${marks})`).run(...ids);
+  })();
+  scheduleAssetCollection();
   broadcast(episodeId, { type: "job:changed", id: ids[0] });
   return ids.length;
 }
@@ -526,21 +535,27 @@ export function deleteProofreadReply(episodeId: string, jobId: string): boolean 
     .get(jobId, episodeId) as { kind: string; state: string } | undefined;
   if (!row || row.kind !== "page-proofread") return false;
   if (!TERMINAL.has(row.state)) throw Object.assign(new Error("Wait for this reply to finish, or cancel it, before deleting it."), { status: 409 });
-  sqlite.prepare("DELETE FROM job_pages WHERE job_id=?").run(jobId);
-  sqlite.prepare("DELETE FROM workflow_jobs WHERE id=?").run(jobId);
+  sqlite.transaction(() => {
+    sqlite.prepare("DELETE FROM job_pages WHERE job_id=?").run(jobId);
+    sqlite.prepare("DELETE FROM workflow_jobs WHERE id=?").run(jobId);
+  })();
+  scheduleAssetCollection();
   broadcast(episodeId, { type: "job:changed", id: jobId });
   return true;
 }
 
 export function clearFinishedJobs(episodeId: string) {
   const rows = sqlite
-    .prepare("SELECT id,state FROM workflow_jobs WHERE episode_id=?")
-    .all(episodeId) as { id: string; state: string }[];
+    .prepare(`SELECT id,state FROM workflow_jobs WHERE episode_id=? AND kind NOT IN (${REVIEW_JOB_KINDS.map(() => '?')})`)
+    .all(episodeId, ...REVIEW_JOB_KINDS) as { id: string; state: string }[];
   const ids = rows.filter((r) => TERMINAL.has(r.state)).map((r) => r.id);
   if (!ids.length) return 0;
   const marks = ids.map(() => "?").join(",");
-  sqlite.prepare(`DELETE FROM job_pages WHERE job_id IN (${marks})`).run(...ids);
-  sqlite.prepare(`DELETE FROM workflow_jobs WHERE id IN (${marks})`).run(...ids);
+  sqlite.transaction(() => {
+    sqlite.prepare(`DELETE FROM job_pages WHERE job_id IN (${marks})`).run(...ids);
+    sqlite.prepare(`DELETE FROM workflow_jobs WHERE id IN (${marks})`).run(...ids);
+  })();
+  scheduleAssetCollection();
   broadcast(episodeId, { type: "job:changed", id: ids[0] });
   return ids.length;
 }

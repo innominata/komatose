@@ -92,6 +92,10 @@ export const lines = sqliteTable('lines', {
 	ocrConfidence: real('ocr_confidence'),
 	sourceState: text('source_state').notNull().default('unreadable'),
 	ignoreReason: text('ignore_reason').notNull().default(''),
+	/** Model name, or "manual", that wrote the source; '' when unknown. */
+	sourceBy: text('source_by').notNull().default(''),
+	/** Model name, or "manual", that wrote the English; '' when unknown. */
+	bodyBy: text('body_by').notNull().default(''),
 	revision: integer('revision').notNull().default(0),
 	body: text('body').notNull(),
 	lineType: text('line_type').notNull().default('plain'),

@@ -150,24 +150,22 @@ export function listTranslateEngines(): TranslateEngineInfo[] {
 	return TRANSLATE_ENGINES.filter((id) => id !== 'qwen').map((id) => {
 		let available = true;
 		let reason: string | undefined;
-		if (id !== 'qwen') {
-			try {
-				if (isCliToolId(id)) {
-					const cli = cliReadiness(id);
-					available = cli.available;
-					reason = cli.reason;
-				} else if (cliAdapters.has(id)) {
-					const adapter = cliAdapters.get(id);
-					available = Boolean(adapter.executable());
-					reason = available ? undefined : `${adapter.label} CLI not found`;
-				} else {
-					available = false;
-					reason = 'Engine unavailable';
-				}
-			} catch {
+		try {
+			if (isCliToolId(id)) {
+				const cli = cliReadiness(id);
+				available = cli.available;
+				reason = cli.reason;
+			} else if (cliAdapters.has(id)) {
+				const adapter = cliAdapters.get(id);
+				available = Boolean(adapter.executable());
+				reason = available ? undefined : `${adapter.label} CLI not found`;
+			} else {
 				available = false;
-				reason = 'CLI discovery failed; set the matching *_BIN override to a runnable executable.';
+				reason = 'Engine unavailable';
 			}
+		} catch {
+			available = false;
+			reason = 'CLI discovery failed; set the matching *_BIN override to a runnable executable.';
 		}
 		return {
 			id,

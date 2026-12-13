@@ -10,6 +10,8 @@ export type OcrReading = {
   translation?: string;
   /** Read from the lettering-mask silhouette instead of the masked crop. */
   view?: 'silhouette';
+  /** A calibrated font reader's verdict on its own reading; other readers leave it unset. */
+  sure?: boolean;
 };
 export type OcrConsensus = { agreed: boolean; source: string; readings: OcrReading[]; decision?: import('./decider').TranscriptionDecision };
 
@@ -64,6 +66,15 @@ export function compareOcrReadings(
     const longest = [...top].sort((a, b) => b.source.length - a.source.length)[0];
     source = (preferred || longest).source.trim();
   }
+  // The series' own font reader, trained on its lettering, outreads general readers: when it is
+  // sure, its reading stands against any disagreement. When it is unsure and no other reader
+  // backs it, the region goes to review rather than taking an unchecked reading.
+  const lead = preferIds[0] ? readings.find((reading) => reading.model === preferIds[0] && reading.view !== 'silhouette'
+    && !reading.error && reading.sure !== undefined && /[\p{L}\p{N}]/u.test(ocrComparableKey(reading.source))) : undefined;
+  if (lead?.sure && !(agreed && top?.includes(lead))) {
+    return { agreed: true, source: lead.source.trim(), readings: readings.filter((reading) => reading.view !== 'silhouette' || ocrComparableKey(reading.source) === ocrComparableKey(lead.source)) };
+  }
+  if (lead && !lead.sure && agreed && top?.includes(lead) && votes(top) < 2) return { agreed: false, source: '', readings };
   // A silhouette read only breaks ties; one that lost is not a reading of its own.
   const kept = agreed && top
     ? readings.filter((reading) => reading.view !== 'silhouette' || top.includes(reading))

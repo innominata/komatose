@@ -8,13 +8,46 @@ import { getDoc, putDoc } from "./workflowStore";
 import { proofreaderRegionCrop, regionCrop } from "./directorMemory";
 import { directorEvent } from "./directorAudit";
 import { auditedDirectorOperation } from "./directorState";
+import { broadcast } from "./realtime";
+
+/**
+ * Delete a region confirmed as artwork (not lettering), and remember its box on the page
+ * so detection and coverage checks do not add it again. Undo restores both. Synchronous,
+ * so it can run inside a transaction; the caller audits it.
+ */
+export function removeArtworkRegion(
+  ctx: Pick<AutomationContext, "run" | "episode">,
+  imageId: string,
+  line: Pick<LineRow, "id" | "x" | "y" | "w" | "h" | "source">,
+  evidence: string,
+) {
+  const deleted = sqlite.prepare("DELETE FROM lines WHERE id=? AND episode_id=?").run(line.id, ctx.episode.id);
+  if (!deleted.changes) return false;
+  const page = getDoc<PageData>(`page:${imageId}`, {});
+  const pending = page.data.pendingCleanRegions?.filter((id) => id !== line.id);
+  const removed = line.x != null && line.y != null && line.w && line.h
+    ? [...(page.data.directorRemovedArtwork ?? []), { box: [line.x, line.y, line.w, line.h] as [number, number, number, number], evidence: evidence.slice(0, 500), runId: ctx.run.id }]
+    : page.data.directorRemovedArtwork;
+  const gone = line.x != null && line.y != null && line.w && line.h
+    ? [...(page.data.directorGoneBoxes ?? []), [line.x, line.y, line.w, line.h] as [number, number, number, number]]
+    : page.data.directorGoneBoxes;
+  putDoc(ctx.episode.id, page.id, { ...page.data, pendingCleanRegions: pending?.length ? pending : undefined, directorRemovedArtwork: removed, directorGoneBoxes: gone }, page.revision);
+  broadcast(ctx.episode.id, { type: "line:delete", id: line.id });
+  directorEvent(ctx.run.id, ctx.episode.id, imageId, "region:removed", {
+    lineId: line.id,
+    source: line.source ?? "",
+    box: line.x != null ? [line.x, line.y, line.w, line.h] : undefined,
+    reason: `Not lettering: ${evidence}`.slice(0, 1000),
+  });
+  return true;
+}
 
 /**
  * Detectors box artwork that looks like lettering (shoelaces, fabric folds,
  * hair strands). OCR then reads junk out of it, and every later stage treats
  * the junk as text: the proofreader is asked to translate it and cleaning is
  * asked to erase the artwork. When one stage says a region holds no lettering,
- * a second, neutral look decides; a region both agree on is excluded.
+ * a second, neutral look decides; a region both agree on is removed.
  */
 
 const letteringSchema = objectSchema({
@@ -42,10 +75,9 @@ export async function regionHasLettering(
 }
 
 /**
- * Exclude `line` as non-text when the neutral check agrees with `doubt` (the
- * stage that first said it holds no lettering). The exclusion is a machine
- * one: final QA checks it against the raw page and undo restores it.
- * Returns true when the region was excluded.
+ * Remove `line` as artwork when the neutral check agrees with `doubt` (the stage
+ * that first said it holds no lettering). Its box is remembered on the page so it
+ * is not detected again; undo restores both. Returns true when it was removed.
  */
 export async function excludeIfNotLettering(
   ctx: AutomationContext,
@@ -67,35 +99,9 @@ export async function excludeIfNotLettering(
   if (check.hasLettering) return false;
   const evidence = `${doubt.stage}: ${doubt.reason} Neutral check: ${check.reason}`;
   await ctx.authorize();
-  await auditedDirectorOperation(ctx.run.id, ctx.episode.id, imageId, "Exclude artwork detected as text", () => {
-    const current = sqlite
-      .prepare("SELECT revision FROM lines WHERE id=? AND episode_id=?")
-      .get(line.id, ctx.episode.id) as { revision: number } | undefined;
-    if (!current) return;
-    const nextRevision = current.revision + 1;
-    sqlite
-      .prepare("UPDATE lines SET source_state='ignored',ignore_reason=?,status='needs_work',revision=?,updated_at=? WHERE id=? AND revision=?")
-      .run(`Director non-text: ${evidence}`.slice(0, 1000), nextRevision, Date.now(), line.id, current.revision);
-    const doc = getDoc<RegionData>(`region:${line.id}`, {});
-    putDoc(
-      ctx.episode.id,
-      doc.id,
-      {
-        ...doc.data,
-        layout: undefined,
-        directorDetectionReview: { runId: ctx.run.id, lineRevision: nextRevision, verdict: "non-text", duplicateOf: "", evidence },
-      },
-      doc.revision,
-    );
-    const page = getDoc<PageData>(`page:${imageId}`, {});
-    if (page.data.pendingCleanRegions?.includes(line.id))
-      putDoc(
-        ctx.episode.id,
-        page.id,
-        { ...page.data, pendingCleanRegions: page.data.pendingCleanRegions.filter((id) => id !== line.id) },
-        page.revision,
-      );
-  });
   directorEvent(ctx.run.id, ctx.episode.id, imageId, "region:non-text", { lineId: line.id, evidence });
+  await auditedDirectorOperation(ctx.run.id, ctx.episode.id, imageId, "Remove artwork detected as text", () => {
+    removeArtworkRegion(ctx, imageId, line, evidence);
+  });
   return true;
 }

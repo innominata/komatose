@@ -6,7 +6,7 @@ import { lines } from "./db/schema";
 import { eq } from "drizzle-orm";
 import { toLine } from "./queries";
 import { broadcast } from "./realtime";
-import { deciderContextCurrent, saveTranscriptionDecision, applyLonePendingSource, ocrReadingsToSuggest, ocrSuggestionReason } from "./ocrConsensus";
+import { consensusSourceBy, deciderContextCurrent, saveTranscriptionDecision, applyLonePendingSource, ocrReadingsToSuggest, ocrSuggestionReason } from "./ocrConsensus";
 import { ocrTranslatorLabel } from "./ocrReview";
 import { suggest } from "./workflowStore";
 
@@ -65,11 +65,11 @@ export function saveFillMissingSource(
     if (ocrResolutionAccepted(result) && result.source.trim()) {
       sqlite
         .prepare(
-          `UPDATE lines SET source=?,source_state='read',ocr_confidence=NULL,updated_at=?
+          `UPDATE lines SET source=?,source_by=?,source_state='read',ocr_confidence=NULL,updated_at=?
            WHERE id=? AND episode_id=? AND source_state!='ignored'
              AND (source IS NULL OR TRIM(source)='')`,
         )
-        .run(result.source, Date.now(), row.id, episodeId);
+        .run(result.source, consensusSourceBy(result), Date.now(), row.id, episodeId);
     }
     let saved = toLine(db.select().from(lines).where(eq(lines.id, line.id)).get()!);
     const applied = ocrResolutionAccepted(result) && !!(saved.source || "").trim();
@@ -100,15 +100,17 @@ export function writeFillMissingEnglish(
   lineId: string,
   body: string,
   updatedBy?: string,
+  /** The translator's name, shown beside the English. */
+  bodyBy = "",
 ) {
   const translation = normalizeTranslation(body.trim());
   if (!translation) return false;
   const result = sqlite
     .prepare(
-      `UPDATE lines SET body=?,status='needs_work',updated_by=?,updated_at=?
+      `UPDATE lines SET body=?,body_by=?,status='needs_work',updated_by=?,updated_at=?
        WHERE id=? AND episode_id=? AND source_state!='ignored' AND TRIM(body)=''`,
     )
-    .run(translation, updatedBy ?? null, Date.now(), lineId, episodeId);
+    .run(translation, bodyBy, updatedBy ?? null, Date.now(), lineId, episodeId);
   if (!result.changes) return false;
   const saved = toLine(db.select().from(lines).where(eq(lines.id, lineId)).get()!);
   broadcast(episodeId, { type: "line:upsert", line: saved });

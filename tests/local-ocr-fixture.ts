@@ -16,7 +16,7 @@ export async function fixturePasses(id: string, operations: import('../src/lib/m
 }
 
 /** Stand-in for CTD: keep the centre of each region, with no installed model dependency. */
-export async function localMaskFixture(opts: { flatClean?: boolean } = {}) {
+export async function localMaskFixture(opts: { flatClean?: boolean; upscale?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'scan-mask-fixture-'));
   const worker = join(root, 'worker.py'), log = join(root, 'calls.jsonl');
   await writeFile(log, '');
@@ -41,6 +41,15 @@ for line in sys.stdin:
         x,y,w,h=msg['box']
         poly=msg.get('polygon') or [{'x':x,'y':y},{'x':x+w,'y':y},{'x':x+w,'y':y+h},{'x':x,'y':y+h}]
         print(json.dumps({'ok':True,'polygon':poly,'confidence':1,'split':False}),flush=True)
+        continue
+    if ${opts.upscale ? 'True' : 'False'} and msg['cmd']=='upscale':
+        with open(${JSON.stringify(log)},'a') as f: f.write(json.dumps(msg)+'\\n')
+        with open(msg['path'],'rb') as f: width,height=struct.unpack('>II',f.read(24)[16:24])
+        width,height=width*msg['scale'],height*msg['scale']
+        rows=(b'\\0'+b'\\xff'*(width*3))*height
+        png=b'\\x89PNG\\r\\n\\x1a\\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',width,height,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(rows))+chunk(b'IEND',b'')
+        with open(msg['out'],'wb') as f: f.write(png)
+        print(json.dumps({'ok':True}),flush=True)
         continue
     assert msg['cmd']=='mask' and (msg.get('detect') or msg.get('regionMask'))
     with open(${JSON.stringify(log)},'a') as f: f.write(json.dumps(msg)+'\\n')
@@ -69,6 +78,7 @@ for line in sys.stdin:
   await fixturePasses('sam-ts-l', ['textMask']);
   if (opts.flatClean) await fixturePasses('lama-manga', ['inpaint']);
   return {
+    python: worker,
     calls: async () => (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line)),
     restore() {
       if (oldPython === undefined) delete process.env.SCAN_WORKFLOW_PYTHON;

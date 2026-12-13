@@ -244,7 +244,11 @@ only to loopback with per-process random access tokens. Their logs are in
 
 GPU mode keeps Hayai on `SCAN_REVIEW_HAYAI_PORT` (18083), PaddleOCR-VL on
 `SCAN_REVIEW_PADDLE_PORT` (18081), and Qwen3-VL-8B on `SCAN_REVIEW_QWEN_PORT`
-(18082). Chat models must use `SCAN_LLM_PORT` (18080).
+(18082). Chat models must use `SCAN_LLM_PORT` (18080). These servers, font readers
+included, also stop after five idle minutes, including one left running by an earlier run
+of the app or started from Setup. Starting an image editor stops any idle review server or
+translation worker on a GPU straight away, so the editor's weights fit in VRAM. A review
+in progress is never interrupted, and the next review starts the server again.
 
 **Admin → Models → Benchmark** scores models against the ten pages
 in `fixtures/test-pages` (*Give My Regards to Black Jack* vol. 1, pp. 1–10). The gold
@@ -276,6 +280,200 @@ is reported as occupied instead of `HTTP 401 Invalid API Key`.
 running, stopped, or serving a different model, with Start / Stop / Restart.
 Stop refuses a PID that is not that reviewer. After `killall llama-server`,
 use that panel rather than assuming the OCR server is still up.
+
+## Font readers
+
+Handwriting-style lettering fonts can defeat every general reader at once. Rabbit Garden
+is lettered in UhBee MiMi, and Strata, PP-OCRv5 and Nova all confuse its look-alike
+vowels (세/새, 녀/너, 뭘/뮐, 웅/융), so consensus rarely agrees. A **font reader** is
+Hayai OCR v2.5 Nova fine-tuned on one series' own lettering. It runs locally like Nova,
+through `ocr/hayai_review.py --arch nova`.
+
+**Series → Font readers** (also the mortarboard button on a font in the series font
+library) trains one:
+
+1. **Gold text.** Real crops are labelled only with text that can be trusted:
+   - the raw replies of the gold proofreader (Proofreader C), matched to lines by text
+     similarity on each page;
+   - lines someone checked by hand under **Gold text → Review lines without gold**.
+
+   The saved script is never used as a label on its own. It is used only to work out
+   which line a reply item belongs to. Checking a line by hand stores the reading in
+   `reader_gold`; the script is not changed. The check survives a refit that nudges or
+   pads the box. If the box is moved or re-cut, the line needs checking again.
+2. **Synthetic crops** (`ocr/font_reader_data.py`) are rendered in the library font, so
+   their labels are exact. The text comes from the series' gold lines, other Korean
+   series and syllable strings weighted toward the font's look-alike vowels. Each crop
+   follows the path a real crop takes: a low-quality page JPEG, the page upscaler for
+   series with upscaled pages, the lettering mask, light-on-dark inversion and the q90
+   crop JPEG. About a third are single text lines.
+3. **Training** (`ocr/font_reader_train.py`) fine-tunes Nova on synthetic plus real
+   crops. Checkpoints are picked on the validation chapters, and the held-out test
+   chapters are then scored for Nova and the trained reader. Before training, each real
+   label is checked against a base reading. A label that matches a neighbouring box far
+   better than its own box (a script that drifted one box over) is held back and listed
+   in the report. Real dialogue bubbles also train as single text lines: each bubble is
+   cut at the gaps between its lines, and its label is divided among the lines by
+   matching it against a base reading of each line. Bubbles where that match is poor
+   are left whole.
+4. The reader is saved as `data/models/review/reader-<series>-<run>/` with a
+   `komatose-reader.json` marker. It is also registered as a model package with the
+   native OCR adapter. **Add to transcription set** runs its Read Text check, adds it to
+   the series set and makes its spelling the series' preferred one. When agreeing
+   readers differ only in spacing or punctuation, the reader's spelling wins.
+
+A font reader is served the way it is scored (`ocr/hayai_decode.py`, settings in the
+marker's `decode`):
+
+- **Line reading.** A bubble whose ink falls into two or more wide bands of similar
+  height is read one text line at a time, and the lines are joined with spaces. On long
+  bubbles a whole-bubble read can lose its place at a line break and skip or repeat
+  syllables. Sound effects and single lines are read whole. If any line reads as
+  anything but plain text, the whole-bubble reading is kept. A line's crop never takes in a
+  neighbouring line: where lines nearly touch, its margin is white instead. A sliver of the
+  next line's tops read as extra syllables (늑대에 대히히 for 늑대에); keeping it out fixed both
+  such lines in chapters 20–22 and changed no other result there or in the validation chapters.
+- **Script mask.** A Korean reader may not write kana, CJK ideographs, loose jamo or
+  `<unk>`. Latin is also masked unless the series' own gold text uses Latin words.
+  Without the mask, stylised sound effects come out as ス작 or ト.
+- **Font check.** The reader keeps a copy of the lettering fonts (`fonts/` in its
+  folder). For each single text line it reads, every one-jamo change the reader itself
+  finds nearly as likely (at most 4 below its own reading in log-likelihood) is drawn in
+  those fonts and matched against the crop where that syllable sits. A syllable changes
+  only when its own glyph already matches well (correlation 0.7 or more, so the
+  position is right) and the alternative matches at least 0.05 better. This catches
+  look-alike slips such as 적 for 정 or 실 for 설. Hand-drawn sound effects match no
+  glyph well and are left alone. It adds about a second per line. On Rabbit Garden it
+  fixed 5 of the development reader's 45 misses and changed none of 288 lines it already
+  read correctly. The shipped reader makes fewer such slips, and on chapter 22 the check
+  had nothing left to fix.
+- **Edge retry.** A stroke at the crop's edge (a speed line, a scrap of bubble outline) can
+  read as one extra syllable after a short sound effect: 덜 as 덜른, 빠 as 빠나. Readings of
+  two or three syllables are read again with a white margin round the crop, and the new
+  reading is kept only when it is the first one minus its last syllable, and that
+  syllable does not repeat the one before it (퍽 퍽 is real). On Rabbit Garden it fixed
+  three held-out lines (two in chapters 20–21, one in the validation chapters) and changed
+  none of 372 lines in chapters 6, 7, 18 and 19 that it already read correctly. The first
+  version of the rule also took margin readings that changed a syllable; that broke as
+  many lines as it fixed.
+
+One run trains at a time, on the GPU with the most free memory (about 10 GB). The
+Hardware page lists it as *Font reader training* and can stop it. A run's crops and
+synthetic data stay under `data/reader-training/<run>/`. They are private page material
+and are never committed.
+
+### Measured: Rabbit Garden in UhBee MiMi
+
+The first reader was trained on Rabbit Garden, a series lettered in UhBee MiMi, a handwriting font
+that the base readers misread. Every score is on lines whose gold text was checked by hand. Each
+reader, base Nova included, is read the way the review server serves it (script mask and line
+reading). CER ignores spacing and punctuation; exact lines must match on every Hangul syllable,
+digit and letter.
+
+Development runs held out chapters 6, 7, 18 and 19 (372 lines) as the test set and chapter 22
+(101 lines):
+
+| Reader | Test chapters | Chapter 22 |
+| --- | --- | --- |
+| Hayai v2.5 Nova | 2.15% CER, 80.6% exact | 2.28% CER, 79.2% exact |
+| Trained on whole bubbles, read whole | 1.47% CER, 86.6% exact | 0.87% CER, 91.1% exact |
+| Also trained on text lines, served with line reading | 1.17% CER, 89.8% exact | 0.81% CER, 94.1% exact |
+
+The reader that ships also trains on the test chapters, keeping chapters 12 and 3 to pick its
+checkpoint. On chapter 22, which it never saw, it reads **0.20% CER and 99 of 101 lines exactly**
+(98.0%); Nova reads 2.35% and 78.2%. The two misses are 똻 (read 똑닝) and 혼 read as 온, in a
+bubble whose lines touch and so is read whole.
+
+Chapters 20 and 21 had no gold text, so they were never trained on either. All 164 lines were
+then checked against their crops:
+
+| Chapters 20–21 | Lines | Hayai v2.5 Nova | Font reader |
+| --- | --- | --- | --- |
+| All lines | 164 | 2.13% CER, 81.1% exact | 0.74% CER, 93.3% exact |
+| Dialogue | 128 | 1.07% CER, 89.8% exact | 0.46% CER, 96.1% exact |
+| Short lines and sound effects | 36 | 36.7% CER, 50.0% exact | 10.0% CER, 83.3% exact |
+
+With edge retry the reader reads 155 of the 162 lines of a clear reading order exactly
+(95.7%, 0.50% CER), against 153 without it. The two lines left out are scattered sound
+effects whose order on the page is a matter of taste.
+
+**Dialogue.** Dialogue is what the reader is for. On the 206 dialogue lines of chapters 20–22,
+which it never trained on, it reads 202 exactly (98.1%, 0.18% CER). Of the four misses, one
+is a scattered shout (와 아 아 아), and two come from region boxes that cut off the top of a line
+(그토록, 먹을). The fourth is 혼 read as 온.
+
+**Pairing it with PP-OCRv5.** Over the 263 checked lines of chapters 20–22, the font reader
+reads 254 exactly and PP-OCRv5 169. The two agree on 81 lines (31%), and every one of those
+is right; all 9 of the reader's misses are lines where they disagree. Because Transcribe
+saves disagreements as suggestions, plain voting with PP-OCRv5 sends about 68% of this
+series' lines to review to catch 9 errors. The reader's own confidence (log-likelihood
+per token) would catch 7 of the 9 misses by flagging the least confident 15% of lines, and
+8 of the 9 at 20%.
+
+**Confidence.** A trained reader reports its confidence, the mean log-likelihood per token of
+its reading of the whole crop. Training calibrates a threshold, `decode.minConfidence`, at the
+15th percentile on the validation chapters; Rabbit Garden's is −0.10. When the series' preferred
+font reader is sure, its reading stands even if the other readers disagree. When it is unsure,
+it needs another reader to agree, or the region is saved as suggestions for review. Readers
+without a confidence (every other model) vote as before. On the same 263 lines, with PP-OCRv5
+as the second reader:
+
+| | Accepted automatically | Wrong among them | Sent to review | Reader misreads caught |
+| --- | --- | --- | --- | --- |
+| Plain voting | 85 | 1 | 178 (68%) | 8 of 9 |
+| With confidence | 226 | 1 | 37 (14%) | 8 of 9 |
+
+The one accepted error is 혼 read as 온 in a long line that the reader is otherwise sure of.
+
+**With Strata as a third reader.** On the 206 dialogue lines of chapters 20–22, the font reader
+reads 202 exactly, Strata 149 and PP-OCRv5 141; Strata failed to answer on 18 of 263 crops
+("Model did not return JSON"). How Transcribe handles those dialogue lines:
+
+| Transcription set | Saved automatically | Wrong among them | Sent to review |
+| --- | --- | --- | --- |
+| Reader, PP-OCRv5 and Strata, with confidence | 199 (97%) | 2 | 7 (3%) |
+| Reader, PP-OCRv5 and Strata, plain voting | 159 | 1 | 47 (23%) |
+| Reader and PP-OCRv5, with confidence | 180 | 1 | 26 (13%) |
+| Reader alone, with confidence | 173 | 1 | 33 (16%) |
+
+The two wrong lines are 혼 read as 온, and a scattered shout (와 아 아 아) that Strata misread the
+same way as the reader. All three readers give the same reading on 55% of dialogue lines.
+
+**Synthetic sound effects did not help.** Adding 8% rendered sound effects (one to three
+syllables of the series font, stretched, tilted, heavy, crossed by speed lines, cut at the
+edge) made the reader worse on real pages: with chapters 20 and 21 held out it read 92.6% of
+their lines exactly and 91.1% of chapter 22, against 95.7% and 98.0% without them, and
+validation peaked at step 250 and fell from there. The font shapes are not what the hand-drawn
+effects look like.
+
+**Labelled sound effects** helped the effects but not the reader. 134 short lines in the
+training chapters that had no gold were read from their crops and added. With chapters 20 and
+21 held out, the retrained reader read 34 of their 35 short lines (the shipped reader 32),
+but 121 of 127 dialogue lines (123), and 96.0% of chapter 22 (98.0%). The shipped reader was
+kept; the labels stay in the gold set for future runs.
+
+The script saved for those chapters by earlier OCR matched only 67% of the lines.
+
+Training took 20 minutes on one RX 7900 XTX. Exporting the crops and rendering 30,000 synthetic
+ones took about 25 minutes more. The run kept 0.75 of the trained weights blended with the base,
+which was the best mix on the validation chapters.
+
+What remains is mostly hand-drawn sound effects (짝, 퍽, 스), which are not in the font and are
+often clipped by their box, and an occasional look-alike syllable. Keep the reader in a
+transcription set with a second reader, so the lines it disagrees on still reach review.
+
+### Font reader readings in Localize Raw
+
+When a series' transcription set includes a font reader, Localize Raw reads every region it sends
+as a close-up with that reader. It uses the same masked crop as Transcribe, from the same censored
+page. The readings go in the page's prompt, numbered by close-up: the whole page is image 1, so
+close-up n is image n + 1. Each reading carries the reader's certainty and, when the reader has a
+calibrated threshold, whether it is confident or unsure. Certainty is the reader's mean per-token
+likelihood. The localizer is told the images stay the authority and that sound effects are
+outside the reader's training. The series' preferred font reader is used when it is set.
+
+If the reader fails on a region, that region simply has no reading, and the page is still
+localized. The readings are kept with the job's snapshot, under `fontReader`.
 
 ## Page clipboard and proofreader
 

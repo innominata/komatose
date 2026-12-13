@@ -113,13 +113,13 @@ test('conversation checks structured context and instruction following', async (
 
 test('batches deduplicate images, retry failed checks, and exclude stale failures from failed queue', () => {
   const row = general();
-  assert.deepEqual(qualificationQueue([row], 'all').map(q => q.op), ['conversation', 'translation', 'transcription', 'detect']);
+  assert.deepEqual(qualificationQueue([row], 'all').map(q => q.op), ['conversation', 'translation', 'transcription', 'sourceDecide', 'detect']);
   row.capabilities = Object.fromEntries(CAPABILITIES.map(({ id }) => [id, pass(row, id)]));
   row.capabilities.imageUnderstanding!.ok = false;
   assert.deepEqual(qualificationQueue([row], 'failed').map(q => q.op), ['imageUnderstanding']);
   row.capabilities.imageUnderstanding!.fingerprint = 'old';
   assert.deepEqual(qualificationQueue([row], 'failed'), []);
-  assert.deepEqual(qualificationQueue([row], 'untested').map(q => q.op), ['imageUnderstanding', 'detect']);
+  assert.deepEqual(qualificationQueue([row], 'untested').map(q => q.op), ['imageUnderstanding', 'sourceDecide', 'detect']);
 });
 
 test('legacy language passes do not qualify general models; browser services retain integration checks', () => {

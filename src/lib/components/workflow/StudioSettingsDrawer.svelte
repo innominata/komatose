@@ -7,6 +7,7 @@
     ["detection", "Text detection", "This chapter"],
     ["clean", "Cleaning", "Just you"],
     ["models", "AI models", "Series"],
+    ["localize", "Localize Raw", "Series · just you"],
     ["director", "Director", "Series"],
     ["guide", "Translation guide", "Chapter + series"],
     ["typography", "Typography", "Series"],

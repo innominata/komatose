@@ -505,6 +505,14 @@ export function startReslice(
   ctx: PageEditCtx,
   opts: ResliceSizeOptions & { imageIds?: string[]; cuts?: number[] } = {},
 ) {
+  return { jobId: runResliceJob(ctx, opts).jobId };
+}
+
+/** Reslice as a background job. `done` settles with the new pages, or undefined if it did not complete. */
+export function runResliceJob(
+  ctx: PageEditCtx,
+  opts: ResliceSizeOptions & { imageIds?: string[]; cuts?: number[] } = {},
+): { jobId: string; done: Promise<ImageRow[] | undefined> } {
   parseResliceSize(opts);
   const abort = new AbortController();
   resliceAborts.set(ctx.episode.id, abort);
@@ -519,10 +527,12 @@ export function startReslice(
     completed: 0,
     total: 0,
   });
-  void (async () => {
+  const done = (async (): Promise<ImageRow[] | undefined> => {
+    let images: ImageRow[] | undefined;
     try {
       await runWithJob({ jobId, step: "reslice" }, async () => {
         const result = await reslicePages(ctx, { ...opts, jobId, abort: abort.signal });
+        if (!abort.signal.aborted) images = result.images;
         updateJob(
           jobId,
           abort.signal.aborted ? "cancelled" : "completed",
@@ -555,8 +565,9 @@ export function startReslice(
     } finally {
       resliceAborts.delete(ctx.episode.id);
     }
+    return images;
   })();
-  return { jobId };
+  return { jobId, done };
 }
 
 /** Apply edited strip breaks as a background job, gated like a reslice. */

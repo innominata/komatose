@@ -3,7 +3,9 @@ import type { ModelGeneration } from '../modelRegistry';
 import { acquireModelUse } from './modelUsage';
 import { ensureManagedModel, managedNeedsStart } from './managedModels';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { fitMessageImages } from './imageLimits';
 import { appendJobLog, jobContext, sanitizeLlmMessages, summarizeModelOutput } from './jobs';
+import { redactSecret } from './envKeyPolicy';
 
 export type HttpProfile = 'llamacpp' | 'openai';
 
@@ -159,6 +161,18 @@ export function fireworksReasoningEffort(
 }
 
 /**
+ * Qwen4's chat template accepts only xhigh, high, low and off, and answers anything else
+ * (the app's none and medium among them) with a 500. The app's levels map onto those.
+ */
+export function qwen4Effort(level: string): 'off' | 'low' | 'high' | 'xhigh' {
+	if (level === 'none' || level === 'off') return 'off';
+	if (level === 'low') return 'low';
+	if (level === 'max' || level === 'xhigh') return 'xhigh';
+	return 'high';
+}
+const isQwen4 = (model: string) => /qwen-?4/i.test(model);
+
+/**
  * The fields that set how much a model thinks. With no level on the model card
  * the app decides: thinking off for images and JSON on hosts that would
  * otherwise spend the output budget on it. A level on the card is sent as-is,
@@ -172,7 +186,9 @@ export function reasoningFields(
 	if (!level) {
 		const out: Record<string, unknown> = {};
 		if (cfg.profile === 'llamacpp' && cfg.requestPreset === 'qwen-thinking')
-			out.chat_template_kwargs = { enable_thinking: opts.thinking, reasoning_effort: opts.thinking ? 'medium' : 'none' };
+			out.chat_template_kwargs = isQwen4(cfg.model)
+				? { enable_thinking: opts.thinking, reasoning_effort: qwen4Effort(opts.thinking ? 'medium' : 'none') }
+				: { enable_thinking: opts.thinking, reasoning_effort: opts.thinking ? 'medium' : 'none' };
 		const think = openaiThinking(cfg.baseUrl, opts.jsonMode, opts.thinking, opts.imageRequest);
 		if (think) out.thinking = think;
 		const effort = fireworksReasoningEffort(cfg.baseUrl, cfg.model, opts.jsonMode, opts.thinking, opts.imageRequest);
@@ -182,7 +198,7 @@ export function reasoningFields(
 	if (isDeepSeekHost(cfg.baseUrl) || isTencentTokenHubHost(cfg.baseUrl))
 		return { thinking: { type: level === 'none' ? 'disabled' : 'enabled' } };
 	if (cfg.profile === 'llamacpp')
-		return { chat_template_kwargs: { enable_thinking: level !== 'none', reasoning_effort: level } };
+		return { chat_template_kwargs: { enable_thinking: level !== 'none', reasoning_effort: isQwen4(cfg.model) ? qwen4Effort(level) : level } };
 	return { reasoning_effort: level };
 }
 
@@ -296,6 +312,8 @@ export async function openaiChatCompletions(
 	if (cfg.requireApiKey !== false && !cfg.apiKey) throw new Error(missingApiKeyMessage(cfg.apiKeyEnv || 'API key'));
 	const url = `${cfg.baseUrl.replace(/\/$/, '')}/chat/completions`;
 	const thinking = opts.thinking !== false;
+	// Tall webtoon pages exceed what vision APIs accept (DeepSeek: 8192 px a side).
+	messages = await fitMessageImages(messages);
 	const imageRequest = messagesHaveImages(messages);
 	const maxTokens = openaiMaxTokens(cfg.baseUrl, requestedMaxTokens(cfg, opts.maxTokens));
 	let outgoing =
@@ -365,7 +383,7 @@ export async function openaiChatCompletions(
 				retriedTemperature = true;
 				continue;
 			}
-			if (!res.ok) throw new Error(`HTTP ${res.status}: ${text.slice(0, 400)}`);
+			if (!res.ok) throw new Error(`HTTP ${res.status}: ${redactSecret(text, cfg.apiKey).slice(0, 400)}`);
 			const json = JSON.parse(text) as {
 				choices?: Array<{
 					finish_reason?: string;

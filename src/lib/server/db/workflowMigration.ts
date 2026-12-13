@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import { mergeGlossaryLists, parseGlossary, serializeGlossary } from "../../glossary";
-import { pruneExportJobs, unlinkAssetFiles, unreferencedAssets } from "../exportRetention";
+import { pruneExportJobs } from "../exportRetention";
+import { scheduleAssetCollection } from '../assetGc';
 
 /** Additive, transactional migrations. Existing comments and upload paths remain intact. */
 export function migrateWorkflow(db: Database.Database) {
@@ -186,7 +187,7 @@ CREATE INDEX IF NOT EXISTS idx_suggestions_episode ON suggestions(episode_id, cr
     db.prepare("INSERT INTO schema_versions VALUES(7,?)").run(Date.now());
     return removed.hashes;
   })();
-  unlinkAssetFiles(unreferencedAssets(db, hashes));
+  if (hashes.length) scheduleAssetCollection();
 }
 
 /** Include every editable line field in optimistic concurrency and history. */

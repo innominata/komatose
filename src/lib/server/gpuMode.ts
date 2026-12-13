@@ -2,7 +2,8 @@ import { managedRuntimeSummary } from './modelUsage';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { LOCAL_REVIEW_MODELS, type LocalReviewModelId } from '../localReviewModels';
+import { LOCAL_REVIEW_MODELS, isFontReaderId, type LocalReviewModelId, type ReviewModelId } from '../localReviewModels';
+import { fontReaderPort, listFontReaders } from './fontReaders';
 import { DATA_DIR } from './paths';
 import { IMAGE_EDIT_MODELS, type ImageEditModelId } from '../imageEdit';
 
@@ -124,7 +125,9 @@ export function llmListenPort() {
   return Math.max(1, Number(process.env.SCAN_LLM_PORT) || 18080);
 }
 
-export function reviewListenPort(id: LocalReviewModelId) {
+export function reviewListenPort(id: ReviewModelId) {
+  // Font readers keep the port they were given at registration (18120 and up).
+  if (isFontReaderId(id)) return fontReaderPort(id) ?? 18120;
   const fallback: Record<LocalReviewModelId, number> = {
     'hayai-ocr-v2': 18083,
     'hayai-ocr-v2.5-nova': 18086,
@@ -149,7 +152,8 @@ export function reviewListenPort(id: LocalReviewModelId) {
 /** GPU review servers bind these loopback ports; chat models must not reuse them. */
 export function reservedReviewService(port: number) {
   if (!komatoseGpuEnabled()) return;
-  return LOCAL_REVIEW_MODELS.find((model) => reviewListenPort(model.id) === port);
+  return LOCAL_REVIEW_MODELS.find((model) => reviewListenPort(model.id) === port)
+    ?? listFontReaders().find((reader) => reader.port === port);
 }
 
 /** The local image editors hold their ports whenever they run, so chat models stay off them. */

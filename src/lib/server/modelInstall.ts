@@ -1,5 +1,5 @@
 import { installedImageEdit } from './imageEdit';
-import { flux3Dir } from './imageEditModels';
+import { fibo2TurboDir, flux3Dir, qwen21TurboDir } from './imageEditModels';
 import { deciderInstalled, deciderRuntimeDir, deciderModelsDir, deciderBinary } from './deciderRuntime';
 import { modelDefaultFor, setModelDefault } from './modelDefaultStore';
 import { activeModelUses, lockModelLifecycle } from './modelUsage';
@@ -14,7 +14,7 @@ import { INSTALL_TARGETS, installTarget, type InstallTarget } from '../installCa
 import { translationModel, type TranslationModel } from '../translationModels';
 import { CHAT_AND_CLI_OPERATIONS, type ModelRow } from '../modelRegistry';
 import { ROLES } from '../types';
-import { QWEN3_VL_ID, QWEN_38_27B_ID, QWEN_38_27B_LABEL } from '../qwenModels';
+import { QWEN3_VL_ID, QWEN_38_27B_ID, QWEN_38_27B_LABEL, QWEN4_35B_ID, QWEN4_35B_LABEL, QWEN4_35B_TARGET } from '../qwenModels';
 import { samTsLInstalled, samTsLWeightsPath } from './detect';
 import { envVar } from './envFile';
 import { IMAGE_EDIT_LIGHTNING_LORA, IMAGE_EDIT_MODELS, imageEditInstallArgs, type ImageEditModelId } from '../imageEdit';
@@ -160,6 +160,10 @@ export function installCommand(target: InstallTarget): { command: string; bin: s
 			bin = pythonFor(ALL_ENV_IDS);
 			args = script('install-llm-model.py');
 			break;
+		case QWEN4_35B_TARGET:
+			bin = pythonFor(ALL_ENV_IDS);
+			args = script('install-llm-model.py', ['--model', QWEN4_35B_TARGET, '--dest', qwen4Dir()]);
+			break;
 		case 'rtdetr':
 		case 'ctd':
 			bin = pythonFor(['env-workflow', 'env-ocr', 'env-review']);
@@ -187,6 +191,9 @@ export function installCommand(target: InstallTarget): { command: string; bin: s
 		case 'hy-mt2-manga-v5':
 		case 'hy-mt2-1.8b-q4':
 		case 'hy-mt2-7b-q4':
+		case 'hy-mt3-7b-q4':
+		case 'hy-mt3-30b-a3b-q4':
+		case 'kanana-2-30b-a3b-q4':
 		case 'imsbee-ko-en-translator':
 		case 'opus-mt-ja-en':
 		case 'shisa-v2.1-qwen3-8b-q4':
@@ -209,6 +216,14 @@ export function installCommand(target: InstallTarget): { command: string; bin: s
 		case 'flux-3-image-klein':
 			bin = pythonFor(['env-workflow', 'env-ocr', 'env-review']);
 			args = script('install-flux3-klein.py');
+			break;
+		case 'qwen-image-2.1-turbo':
+			bin = pythonFor(['env-workflow', 'env-ocr', 'env-review']);
+			args = script('install-qwen-image-21-turbo.py');
+			break;
+		case 'fibo-2.0-edit-turbo':
+			bin = pythonFor(['env-workflow', 'env-ocr', 'env-review']);
+			args = script('install-fibo-20-edit-turbo.py');
 			break;
 		case 'aot':
 		case 'lama-manga':
@@ -325,6 +340,34 @@ function quantWeightsPresent(id: string): boolean {
 	}
 }
 
+/**
+ * Installer environment: .env's HF_KEY (or HF_TOKEN) becomes HF_TOKEN, which
+ * huggingface_hub and the scripts' own Hugging Face downloads send as the access token.
+ */
+function installEnv(): NodeJS.ProcessEnv {
+	const token = envVar('HF_KEY') || envVar('HF_TOKEN');
+	return token ? { ...process.env, HF_TOKEN: token } : process.env;
+}
+
+/** Where the Qwen 4 35B A3B weights go (install-llm-model.py's default). */
+function qwen4Dir() {
+	return envVar('SCAN_QWEN4_MODELS_DIR') || join(homedir(), 'models/unsloth/Qwen4-35B-A3B-GGUF');
+}
+const QWEN4_FILES = {
+	model: 'UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf',
+	shard: 'UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf',
+	projector: 'mmproj-F16.gguf',
+};
+function qwen4Installed(): boolean {
+	return Object.values(QWEN4_FILES).every((file) => {
+		try {
+			return statSync(join(qwen4Dir(), file)).size > 4;
+		} catch {
+			return false;
+		}
+	});
+}
+
 function llmChatInstalled(): boolean {
 	const dir = envVar('SCAN_LLM_MODELS_DIR') || join(homedir(), 'models/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF');
 	try {
@@ -352,6 +395,10 @@ export function targetInstalled(target: InstallTarget): { installed: boolean; de
 				? { installed: true, detail: path }
 				: { installed: false, detail: `No ${spec.label} Python on this machine` };
 		}
+		case QWEN4_35B_TARGET:
+			return qwen4Installed()
+				? { installed: true }
+				: { installed: false, detail: 'The GGUF shards or vision projector are missing' };
 		case 'qwen3.8-27b':
 			return llmChatInstalled()
 				? { installed: true }
@@ -399,10 +446,12 @@ export function targetInstalled(target: InstallTarget): { installed: boolean; de
 				? { installed: true }
 				: { installed: false, detail: 'sd-server is not built' };
 		case 'flux-3-image-klein':
-			if (!installedImageEdit('flux-3-image-klein'))
+		case 'qwen-image-2.1-turbo':
+		case 'fibo-2.0-edit-turbo':
+			if (!installedImageEdit(target.id as ImageEditModelId))
 				return existsSync(sdServerBin())
 					? { installed: false, detail: 'Weights not downloaded' }
-					: { installed: false, detail: 'sd-server is not built (install Qwen-Image-Edit 2511 first)' };
+					: { installed: false, detail: 'sd-server is not built' };
 			return { installed: true };
 		case 'qwen-image-edit-2511-q3':
 		case 'qwen-image-edit-2511-q2': {
@@ -583,7 +632,7 @@ export function startInstall(targetId: string, upgradeRuntime = false): InstallJ
         }
       }
       controller.signal.throwIfAborted();
-	const child = spawn(bin, args, { cwd: ROOT, env: process.env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+	const child = spawn(bin, args, { cwd: ROOT, env: installEnv(), detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
 	store.children.set(targetId, child);
 	let buffer = '';
 	let stderrTail = '';
@@ -851,6 +900,7 @@ export function ensureInstalledModelRows(targetId: string) {
 	if (targetId === 'env-review' || targetId === 'env-workflow')
 		invalidateTorchProbe(targetId === 'env-review' ? 'env-review' : 'env-workflow');
 	if (targetId === 'qwen3.8-27b') ensureChatRow();
+	if (targetId === QWEN4_35B_TARGET) ensureQwen4Row();
 	if (targetId === 'qwen3-vl-8b') ensureQwen3VlManaged();
 }
 
@@ -879,6 +929,46 @@ function ensureChatRow() {
 			roles: [...ROLES],
 			http: { baseUrl: '', apiKeyEnv: 'LLAMASWAP_API_KEY' },
 			managedLaunch: toHomeLaunch(preset),
+			requestPreset: 'qwen-thinking',
+			seeded: false,
+			operationsLocked: false,
+		} as ModelRow);
+	} catch {
+		/* The weights are installed either way; the row can be added by hand. */
+	}
+}
+
+/**
+ * Qwen 4 35B A3B's managed launch. -ngl is left unset (gpuLayers -1) so llama.cpp's -fit puts
+ * as much of the model on the card as fits, experts included: measured about 4x the output
+ * and 10x the prompt speed of --cpu-moe. It expects a card of its own.
+ * The model's own chat template (--jinja) handles thinking via enable_thinking.
+ */
+function ensureQwen4Row() {
+	try {
+		if (findRegistryRow(QWEN4_35B_ID)) return;
+		const dir = qwen4Dir();
+		upsertRegistryRow({
+			id: QWEN4_35B_ID,
+			name: QWEN4_35B_LABEL,
+			slug: QWEN4_35B_ID,
+			access: 'local_http',
+			runtime: 'llamacpp',
+			operations: [...CHAT_AND_CLI_OPERATIONS],
+			roles: [...ROLES],
+			http: { baseUrl: '', apiKeyEnv: 'LLAMASWAP_API_KEY' },
+			managedLaunch: toHomeLaunch({
+				...launchPreset('generic'),
+				// Qwen 4 needs a newer llama.cpp than the shared build may be.
+				...(envVar('SCAN_QWEN4_LLAMA_SERVER') ? { executable: envVar('SCAN_QWEN4_LLAMA_SERVER') } : {}),
+				modelPath: join(dir, QWEN4_FILES.model),
+				projectorPath: join(dir, QWEN4_FILES.projector),
+				port: 18095,
+				contextSize: 262144,
+				gpuLayers: -1,
+				// The template falls back to `medium`, which it then rejects, for clients that send no effort.
+				extraArgs: ['--jinja', '-fit', 'on', '-fa', 'on', '--reasoning-effort', 'high'],
+			}),
 			requestPreset: 'qwen-thinking',
 			seeded: false,
 			operationsLocked: false,
@@ -992,6 +1082,15 @@ function uninstallPathsFor(targetId: string): { paths: UninstallPath[]; alsoRemo
 		paths.push(describePath(join(ROOT, `.venv-${targetId.slice(4)}`), `Python environment ${targetId.slice(4)}`));
 		return { paths, alsoRemoves, warnings };
 	}
+	if (targetId === QWEN4_35B_TARGET) {
+		paths.push(describePath(qwen4Dir(), 'Chat model weights (GGUF shards + vision projector)'));
+		const row = findRegistryRow(QWEN4_35B_ID);
+		if (row?.managedLaunch && String(row.managedLaunch.modelPath || '').startsWith(qwen4Dir())) {
+			alsoRemoves.push(row.name);
+			warnings.push(`The managed entry “${row.name}” points at these weights and is removed with them.`);
+		}
+		return { paths, alsoRemoves, warnings };
+	}
 	if (targetId === 'qwen3.8-27b') {
 		const dir = envVar('SCAN_LLM_MODELS_DIR') || join(homedir(), 'models/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF');
 		paths.push(describePath(dir, 'Chat model weights (GGUF + vision projector)'));
@@ -1065,6 +1164,16 @@ function uninstallPathsFor(targetId: string): { paths: UninstallPath[]; alsoRemo
 		warnings.push('A running editor must be stopped first.');
 		return { paths, alsoRemoves, warnings };
 	}
+	if (targetId === 'qwen-image-2.1-turbo') {
+		paths.push(describePath(qwen21TurboDir(), 'Qwen Image 2.1 Turbo weights, VAE and encoder'));
+		warnings.push('A running editor must be stopped first.');
+		return { paths, alsoRemoves, warnings };
+	}
+	if (targetId === 'fibo-2.0-edit-turbo') {
+		paths.push(describePath(fibo2TurboDir(), 'Fibo 2.0 Edit Turbo weights, VAE and encoder'));
+		warnings.push('A running editor must be stopped first.');
+		return { paths, alsoRemoves, warnings };
+	}
 	const marker = quantMarker(targetId);
 	if (marker) {
 		const dir = imageEditModelDir('qwen-image-edit-2511');
@@ -1112,6 +1221,8 @@ export function uninstallPlan(targetId: string): UninstallPlan {
 		if (!row.managedLaunch) continue;
 		const uses = targetId === 'd1-3b' || targetId === 'llama-decider' ? row.id === 'd1-3b' : targetId === 'qwen3.8-27b'
 			? row.id === QWEN_38_27B_ID
+			: targetId === QWEN4_35B_TARGET
+			? row.id === QWEN4_35B_ID
 			: targetId === 'qwen3-vl-8b'
 				? row.id === QWEN3_VL_CHAT_ID || row.id === QWEN3_VL_ID
 				: false;
@@ -1192,6 +1303,7 @@ function uninstallTargetFiles(targetId: string): UninstallPlan {
 	}
 	const chatDir = envVar('SCAN_LLM_MODELS_DIR') || join(homedir(), 'models/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF');
 	if (targetId === 'qwen3.8-27b') removeRowIfUninstalled(QWEN_38_27B_ID, chatDir);
+	if (targetId === QWEN4_35B_TARGET) removeRowIfUninstalled(QWEN4_35B_ID, qwen4Dir());
 	if (targetId === 'qwen3-vl-8b') {
 		removeRowIfUninstalled(QWEN3_VL_CHAT_ID, join(reviewDir(), 'qwen3-vl-8b'));
 		detachManagedIfUninstalled(QWEN3_VL_ID, join(reviewDir(), 'qwen3-vl-8b'));

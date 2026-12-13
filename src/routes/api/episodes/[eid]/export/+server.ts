@@ -4,7 +4,7 @@ import { fail, messageOf, requireEpisodeAccess, requireUser, statusOf } from '$l
 import type { RequestHandler } from './$types';
 
 /** Legacy API uses the same readiness gate and snapshot job as the workflow. */
-export const GET: RequestHandler = async ({ locals, params, url }) => {
+export const POST: RequestHandler = async ({ locals, params, url }) => {
  try {
   const user = requireUser(locals.user);
   const { episode, series } = await requireEpisodeAccess(user, params.eid);

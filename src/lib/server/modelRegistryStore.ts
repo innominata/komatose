@@ -1,5 +1,6 @@
 import type { CapabilitySample } from '../modelCapabilities';
 import { discoverModelPackages, packageRows } from './modelPackages';
+import { allowedProbeKeyEnv } from './envKeyPolicy';
 import { validateManagedLaunch, type ManagedLaunch, type RequestPreset } from '../managedModels';
 import { assertModelIdentityEditable } from './modelUsage';
 import { reservedReviewService } from './gpuMode';
@@ -314,8 +315,8 @@ export function createRemoteHttpRow(input: {
 	const slug = String(input.slug || id).trim();
 	if (!slug) throw Object.assign(new Error('Choose a model slug'), { status: 400 });
 	const apiKeyEnv = String(input.apiKeyEnv || 'OPENAI_API_KEY').trim();
-	if (!/^[A-Z][A-Z0-9_]*$/.test(apiKeyEnv)) {
-		throw Object.assign(new Error('API key field must be an environment variable name, not a secret'), { status: 400 });
+	if (!allowedProbeKeyEnv(apiKeyEnv)) {
+		throw Object.assign(new Error('API key field must be an allowed API-key environment variable name, not a secret'), { status: 400 });
 	}
 	const operations = (input.operations || [...CHAT_AND_CLI_OPERATIONS]).filter((item) => item !== 'cleaning');
 	const row: ModelRow = {
@@ -365,8 +366,8 @@ export function updateRegistryRow(id: string, patch: Partial<ModelRow>): ModelRo
 	if (Array.isArray(patch.roles)) next.roles = patch.roles;
 	if ((current.access === 'remote_http' || current.runtime === 'openai' || current.runtime === 'llamacpp' || current.runtime === 'qwen3vl') && patch.http) {
 		const apiKeyEnv = String(patch.http.apiKeyEnv || current.http?.apiKeyEnv || '').trim();
-		if (apiKeyEnv && !/^[A-Z][A-Z0-9_]*$/.test(apiKeyEnv)) {
-			throw Object.assign(new Error('API key field must be an environment variable name, not a secret'), { status: 400 });
+		if (apiKeyEnv && !allowedProbeKeyEnv(apiKeyEnv)) {
+			throw Object.assign(new Error('API key field must be an allowed API-key environment variable name, not a secret'), { status: 400 });
 		}
 		next.http = {
 			baseUrl:
@@ -405,7 +406,7 @@ export function createLocalHttpRow(input: {
 	let n = 2;
 	while (taken.has(id)) id = `${base}-${n++}`;
 	const key = (input.apiKeyEnv || '').trim();
-	if (key && !/^[A-Z][A-Z0-9_]*$/.test(key)) throw new Error('Use an API-key environment variable name');
+	if (key && !allowedProbeKeyEnv(key)) throw new Error('Use an allowed API-key environment variable name');
 	const requestPreset = input.requestPreset ?? 'generic';
 	if (requestPreset !== 'generic' && requestPreset !== 'qwen-thinking') throw new Error('Unknown request preset');
 	let managedLaunch: ManagedLaunch | null = null;

@@ -10,6 +10,8 @@ import subprocess
 import sys
 import urllib.request
 
+from model_download_deps import hf_urlopen
+
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = json.loads((ROOT / 'src/lib/translationModels.json').read_text())
 
@@ -31,7 +33,7 @@ def download(url, path, spec):
     partial = path.with_suffix(path.suffix + '.download')
     print(f"Downloading {url} ({spec['bytes']:,} bytes)", flush=True)
     try:
-        with urllib.request.urlopen(url, timeout=120) as response, partial.open('wb') as output:
+        with hf_urlopen(url, timeout=120) as response, partial.open('wb') as output:
             shutil.copyfileobj(response, output, 1024 * 1024)
         if not verified(partial, spec):
             raise RuntimeError(f"Size or SHA256 verification failed for {path.name}")

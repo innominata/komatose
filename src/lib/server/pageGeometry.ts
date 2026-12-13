@@ -147,6 +147,9 @@ export async function applyPageGeometry(episodeId: string, oldPage: ImageRow, ne
   const pageState=async(saved:PageData):Promise<PageData>=>{
     const page:PageData={...saved,placedAssets:await transformPageAssets(saved.placedAssets,t),geometryFrameId:frameId,completed:undefined,maskDiagnostics:undefined};
     if(dpiScale!==1) page.dpi=(saved.dpi??oldPage.dpi??72)*dpiScale;
+    // Upscaling records its factor; resizing an upscaled page changes how much of it is padding.
+    const upscaled=(saved.upscaled??1)*(dpiScale!==1?dpiScale:saved.upscaled?Math.sqrt(t.sx*t.sy):1);
+    page.upscaled=upscaled>1.05?upscaled:undefined;
     for(const key of ['prepared','original','cleaned','cleanBase','previousArtwork','mask'] as const) if(saved[key]) page[key]=await raster(saved[key]!,key==='mask');
     if(page.prepared) {page.preparedAt=newPage.updatedAt;page.thumbnail=await storePageThumbnail(await compositePageAssets(await readAsset(page.cleaned??page.cleanBase??page.prepared),page));page.thumbnailAt=newPage.updatedAt;}
     if(saved.strokes) page.strokes=saved.strokes.map(s=>({...s,radius:s.radius*Math.sqrt(t.sx*t.sy),points:s.points.map(p=>({x:(p.x*oldPage.width*t.sx+t.dx)/t.width,y:(p.y*oldPage.height*t.sy+t.dy)/t.height}))}));

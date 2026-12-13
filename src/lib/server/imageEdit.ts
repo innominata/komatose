@@ -92,6 +92,8 @@ const states: States = (globalState.__scanImageEditStates ??= {
   'qwen-image-edit-2511-q3': freshState(),
   'qwen-image-edit-2511-q2': freshState(),
   'flux-3-image-klein': freshState(),
+  'qwen-image-2.1-turbo': freshState(),
+  'fibo-2.0-edit-turbo': freshState(),
 });
 
 function modelState(id: ImageEditModelId): ModelState {
@@ -549,7 +551,14 @@ const modelFiles = (id: ImageEditModelId) => imageEditModelFiles()[id];
 
 /** The install instruction for whichever editor was asked for. */
 export function missingImageEditError(id: ImageEditModelId) {
-  const script = ['scripts/install-image-edit-model.py', ...imageEditInstallArgs(id)].join(' ');
+  const script =
+    id === 'flux-3-image-klein'
+      ? 'scripts/install-flux3-klein.py'
+      : id === 'qwen-image-2.1-turbo'
+        ? 'scripts/install-qwen-image-21-turbo.py'
+        : id === 'fibo-2.0-edit-turbo'
+          ? 'scripts/install-fibo-20-edit-turbo.py'
+          : ['scripts/install-image-edit-model.py', ...imageEditInstallArgs(id)].join(' ');
   return failure(
     `${modelFiles(id).label} is not installed. Run ${script} and build stable-diffusion.cpp (${bin()}).`,
     400,
@@ -642,9 +651,19 @@ async function service(abort: AbortSignal, id: ImageEditModelId): Promise<Servic
   return start(abort, id);
 }
 
-/** Unload the chat models on this editor's device before it claims the card. */
+/**
+ * Unload the chat models on this editor's device before it claims the card, and any idle
+ * OCR or font reader and translation worker holding a GPU. sd.cpp places its weights by
+ * the free memory it finds, so a reader nobody is using would push them out to RAM.
+ */
 export async function releaseCardForImageEdit(id?: ImageEditModelId, signal?: AbortSignal): Promise<string[]> {
   const model = current(id);
+  const [{ unloadIdleReviewServers }, { stopIdleTranslationRuntime }] = await Promise.all([
+    import('./localReview'), import('./translationRuntime'),
+  ]);
+  await unloadIdleReviewServers(true);
+  await stopIdleTranslationRuntime(true);
+  signal?.throwIfAborted();
   const displaced = displacedChatModels(model);
   for (const chatId of displaced) {
     await releaseManagedChatForImageEdit(chatId,signal);

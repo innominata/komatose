@@ -42,6 +42,7 @@ function sampleArgs(id: ImageEditModelId) {
   // 2.1 selects a resolution-dependent flow schedule; the edit weights expect 3.
   const flowShift = tuning('FLOW_SHIFT', model.sampling.flowShift ?? NaN);
   if (Number.isFinite(flowShift)) sample.flow_shift = flowShift;
+  if (model.sampling.customSigmas?.length) sample.custom_sigmas = model.sampling.customSigmas;
   const args: Record<string, unknown> = { sample_params: sample };
   // Without full strength the sampler only truncates the schedule and the marked
   // lettering survives; the removal mask decides what is repainted instead.
@@ -160,7 +161,6 @@ async function editCrop(
   const form = new FormData();
   form.append('prompt', `${buildImageEditPrompt(instructions)} <sd_cpp_extra_args>${JSON.stringify(sampleArgs(id))}</sd_cpp_extra_args>`);
   form.append('image', new Blob([new Uint8Array(image)], { type: 'image/png' }), 'crop.png');
-  form.append('mask', new Blob([new Uint8Array(mask)], { type: 'image/png' }), 'mask.png');
   form.append('size', `${width}x${height}`);
   const response = await fetch(`${baseUrl.replace(/\/$/, '')}/v1/images/edits`, {
     method: 'POST', body: form, signal,

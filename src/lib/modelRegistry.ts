@@ -91,6 +91,7 @@ export const MODEL_RUNTIMES = [
 	'cat-translate',
 	'hy-manga',
 	'hy-mt',
+	'kanana',
 	'ko-en-minrnn',
 	'opus-mt-ja-en',
 	'shisa',
@@ -270,6 +271,33 @@ export const SEED_ROWS: ModelRow[] = [
 		runtime: 'hy-mt',
 		operations: [...CHAT_AND_CLI_OPERATIONS],
 		languages: ['japanese', 'korean'],
+	}),
+	row({
+		id: 'hy-mt3-7b-q4',
+		name: 'Hy-MT3 7B Q4',
+		slug: 'hy-mt3-7b-q4',
+		access: 'local_http',
+		runtime: 'hy-mt',
+		operations: [...CHAT_AND_CLI_OPERATIONS],
+		languages: ['japanese', 'korean'],
+	}),
+	row({
+		id: 'hy-mt3-30b-a3b-q4',
+		name: 'Hy-MT3 30B-A3B Q4',
+		slug: 'hy-mt3-30b-a3b-q4',
+		access: 'local_http',
+		runtime: 'hy-mt',
+		operations: [...CHAT_AND_CLI_OPERATIONS],
+		languages: ['japanese', 'korean'],
+	}),
+	row({
+		id: 'kanana-2-30b-a3b-q4',
+		name: 'Kanana 2 30B-A3B Q4',
+		slug: 'kanana-2-30b-a3b-q4',
+		access: 'local_http',
+		runtime: 'kanana',
+		operations: [...CHAT_AND_CLI_OPERATIONS],
+		languages: ['korean'],
 	}),
 	row({
 		id: 'imsbee-ko-en-translator',
@@ -458,7 +486,7 @@ export function isOcrSpecialist(row: ModelRow): boolean {
 }
 
 export function isTranslationSpecialist(row: ModelRow): boolean {
-	return row.runtime === 'cat-translate' || row.runtime === 'hy-manga' || row.runtime === 'hy-mt' || row.runtime === 'ko-en-minrnn' || row.runtime === 'opus-mt-ja-en' || row.runtime === 'shisa' || row.runtime === 'sugoi-ja-en' || row.runtime === 'translategemma';
+	return row.runtime === 'cat-translate' || row.runtime === 'hy-manga' || row.runtime === 'hy-mt' || row.runtime === 'kanana' || row.runtime === 'ko-en-minrnn' || row.runtime === 'opus-mt-ja-en' || row.runtime === 'shisa' || row.runtime === 'sugoi-ja-en' || row.runtime === 'translategemma';
 }
 
 export function isProbeable(row: ModelRow): boolean {

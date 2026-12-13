@@ -587,8 +587,8 @@
     ctx.globalCompositeOperation = "source-over";
     return canvas;
   }
-  function rebuildBlurOverlay() {
-    if (!page || !cloneOverlay || !blurFiltered || !blurMask) return;
+  function rebuildMaskedOverlay(source: HTMLCanvasElement | null) {
+    if (!page || !cloneOverlay || !source || !blurMask) return;
     if (cloneOverlay.width !== page.width || cloneOverlay.height !== page.height) {
       cloneOverlay.width = page.width;
       cloneOverlay.height = page.height;
@@ -596,15 +596,15 @@
     const ctx = cloneOverlay.getContext("2d");
     if (!ctx) return;
     ctx.clearRect(0, 0, cloneOverlay.width, cloneOverlay.height);
-    ctx.drawImage(blurFiltered, 0, 0);
+    ctx.drawImage(source, 0, 0);
     ctx.globalCompositeOperation = "destination-in";
     ctx.drawImage(blurMask, 0, 0);
     ctx.globalCompositeOperation = "source-over";
   }
-  function stampBlurPreview(points: Point[]) {
-    if (!page || !cloneOverlay || !blurFiltered) return;
+  function stampMaskedOverlay(source: HTMLCanvasElement | null, points: Point[], stampFeather?: number) {
+    if (!page || !cloneOverlay || !source) return;
     const mask = ensureBlurMask();
-    const kernel = featherStampCanvas(Math.max(1, radius));
+    const kernel = featherStampCanvas(Math.max(1, radius), stampFeather);
     const maskCtx = mask?.getContext("2d");
     if (!mask || !kernel || !maskCtx) return;
     const pixels = interpolateBrushPixels(points, page.width, page.height);
@@ -612,7 +612,7 @@
     for (const dest of pixels) {
       maskCtx.drawImage(kernel, dest.x - r, dest.y - r);
     }
-    rebuildBlurOverlay();
+    rebuildMaskedOverlay(source);
   }
   $effect(() => {
     if (tool !== "blur" || !page || !pageImage) {
@@ -637,9 +637,10 @@
       clearCloneOverlay();
       return;
     }
+    let cancelled = false;
     const image = new Image();
     image.onload = () => {
-      if (pageImage !== src || tool !== "blur") return;
+      if (cancelled || pageImage !== src || tool !== "blur") return;
       const canvas = document.createElement("canvas");
       canvas.width = width;
       canvas.height = height;
@@ -653,6 +654,9 @@
       clearCloneOverlay();
     };
     image.src = src;
+    return () => {
+      cancelled = true;
+    };
   });
   $effect(() => {
     if (tool !== "blur" || !drawing) {
@@ -667,36 +671,9 @@
       clearCloneOverlay();
     }
     if (blurPainted >= pts.length) return;
-    stampBlurPreview(blurPainted === 0 ? pts : pts.slice(blurPainted - 1));
+    stampMaskedOverlay(blurFiltered, blurPainted === 0 ? pts : pts.slice(blurPainted - 1));
     blurPainted = pts.length;
   });
-  function rebuildRestoreOverlay() {
-    if (!page || !cloneOverlay || !restoreSnapshot || !blurMask) return;
-    if (cloneOverlay.width !== page.width || cloneOverlay.height !== page.height) {
-      cloneOverlay.width = page.width;
-      cloneOverlay.height = page.height;
-    }
-    const ctx = cloneOverlay.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, cloneOverlay.width, cloneOverlay.height);
-    ctx.drawImage(restoreSnapshot, 0, 0);
-    ctx.globalCompositeOperation = "destination-in";
-    ctx.drawImage(blurMask, 0, 0);
-    ctx.globalCompositeOperation = "source-over";
-  }
-  function stampRestorePreview(points: Point[]) {
-    if (!page || !cloneOverlay || !restoreSnapshot) return;
-    const mask = ensureBlurMask();
-    const kernel = featherStampCanvas(Math.max(1, radius), feather);
-    const maskCtx = mask?.getContext("2d");
-    if (!mask || !kernel || !maskCtx) return;
-    const pixels = interpolateBrushPixels(points, page.width, page.height);
-    const r = Math.max(1, radius);
-    for (const dest of pixels) {
-      maskCtx.drawImage(kernel, dest.x - r, dest.y - r);
-    }
-    rebuildRestoreOverlay();
-  }
   const stampSrc = $derived(
     tool === "restore" && pageDoc?.data.previousArtwork
       ? asset(pageDoc.data.previousArtwork)
@@ -718,9 +695,10 @@
     const kind = tool;
     const width = page.width;
     const height = page.height;
+    let cancelled = false;
     const image = new Image();
     image.onload = () => {
-      if (stampSrc !== src || tool !== kind) return;
+      if (cancelled || stampSrc !== src || tool !== kind) return;
       const canvas = document.createElement("canvas");
       canvas.width = width;
       canvas.height = height;
@@ -733,6 +711,9 @@
       clearCloneOverlay();
     };
     image.src = src;
+    return () => {
+      cancelled = true;
+    };
   });
   $effect(() => {
     if (!stampTool || !drawing) {
@@ -747,7 +728,7 @@
       clearCloneOverlay();
     }
     if (restorePainted >= pts.length) return;
-    stampRestorePreview(restorePainted === 0 ? pts : pts.slice(restorePainted - 1));
+    stampMaskedOverlay(restoreSnapshot, restorePainted === 0 ? pts : pts.slice(restorePainted - 1), feather);
     restorePainted = pts.length;
   });
   const cloneDest = $derived.by(() => {
@@ -924,7 +905,20 @@
     observer.observe(scroller);
     if (mainPageEl) observer.observe(mainPageEl);
     scroller.addEventListener("scroll", queueRawPeek, { passive: true });
-    return () => { observer.disconnect(); scroller.removeEventListener("scroll", queueRawPeek); };
+    return () => {
+      observer.disconnect();
+      scroller.removeEventListener("scroll", queueRawPeek);
+      if (rawPeekFrame) {
+        cancelAnimationFrame(rawPeekFrame);
+        rawPeekFrame = 0;
+      }
+    };
+  });
+  $effect(() => () => {
+    clearTimeout(settleTimer);
+    if (stripFrame) { cancelAnimationFrame(stripFrame); stripFrame = 0; }
+    if (rawPeekFrame) { cancelAnimationFrame(rawPeekFrame); rawPeekFrame = 0; }
+    if (anchorFrame) { cancelAnimationFrame(anchorFrame); anchorFrame = 0; }
   });
   let overscrollFor = "";
   const viewMode = $derived(continuous ? "strip" : gutter ? "page" : "");

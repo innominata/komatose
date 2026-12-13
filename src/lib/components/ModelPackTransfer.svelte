@@ -87,13 +87,14 @@
 		if (!res.ok) throw new Error(json.error || 'Request failed');
 		return json;
 	}
-	async function loadExportPreview() {
+	async function loadExportPreview(seq?: number) {
 		const res = await fetch('/api/admin/model-pack', {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ action: 'export-preview', includePrivate }),
 		});
 		const json = await res.json();
+		if (seq != null && seq !== previewSeq) return;
 		if (!res.ok) throw new Error(json.error || 'Could not preview export');
 		exportPreview = {
 			includePrivate: json.includePrivate === true,
@@ -103,10 +104,12 @@
 			counts: json.counts || { models: 0, profiles: 0 },
 		};
 	}
+	let previewSeq = 0;
 	$effect(() => {
 		includePrivate;
-		void loadExportPreview().catch((e) => {
-			error = e instanceof Error ? e.message : String(e);
+		const seq = ++previewSeq;
+		void loadExportPreview(seq).catch((e) => {
+			if (seq === previewSeq) error = e instanceof Error ? e.message : String(e);
 		});
 	});
 	async function exportPack() {

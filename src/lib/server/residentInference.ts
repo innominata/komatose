@@ -36,6 +36,18 @@ export function processArgs(pid: number): string[] {
 	}
 }
 
+/**
+ * Whether a llama-server or Python worker was started on a GPU: `-dev`/`--device`
+ * names a device other than `cpu`/`none`, and llama.cpp offloads at least one layer.
+ */
+export function processHoldsGpu(pid: number | undefined): boolean {
+	if (!pid) return false;
+	const args = processArgs(pid);
+	const device = flagValue(args, ['--device', '-dev']);
+	if (!device || device === 'cpu' || device === 'none') return false;
+	return flagValue(args, ['-ngl', '--n-gpu-layers']) !== '0';
+}
+
 export type PortOccupant = { pid: number; alias: string; token: string };
 
 /** llama-server `--alias`/`-a`, or Hayai's review worker script. */
@@ -116,6 +128,8 @@ export type ReviewVerdict = 'ready' | 'loading' | 'unauthorized' | 'mismatch' | 
 
 /** Python review workers expose model identity on `/health`; llama-server uses `/v1/models`. */
 const HEALTH_IDENTITY_REVIEW_MODELS = new Set(['hayai-ocr-v2', 'hayai-ocr-v2.5-nova', 'pp-ocrv5-korean', 'manga-ocr', 'manga-ocr-nar-small']);
+/** Trained font readers run the Hayai worker, so they report identity on `/health` too. */
+const healthIdentity = (id: string) => HEALTH_IDENTITY_REVIEW_MODELS.has(id) || /^reader-[a-z0-9][a-z0-9-]{0,62}$/.test(id);
 
 /**
  * llama-server `/health` is unauthenticated, so a chat model on a review port
@@ -133,7 +147,7 @@ export async function reviewServiceVerdict(
 	const timed = () =>
 		AbortSignal.any([...(abort ? [abort] : []), AbortSignal.timeout(timeoutMs)]);
 	try {
-		if (HEALTH_IDENTITY_REVIEW_MODELS.has(id)) {
+		if (healthIdentity(id)) {
 			const response = await fetch(`${url}/health`, { headers, signal: timed() });
 			if (response.status === 401) return { verdict: 'unauthorized', status: 401 };
 			if (response.status === 503 || response.status === 409)

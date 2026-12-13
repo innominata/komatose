@@ -14,7 +14,8 @@ const { db, sqlite } = await import("../src/lib/server/db");
 const { users, series, episodes, images, lines, comments } = await import("../src/lib/server/db/schema");
 const { episodeOwnsAsset, getDoc, peekUndo, putDoc, storeAsset, assetPath } = await import("../src/lib/server/workflowStore");
 const { createJob, jobPollStamp, listJobs, updateJob } = await import("../src/lib/server/jobs");
-const { pruneExportJobs, unlinkAssetFiles, unreferencedAssets } = await import("../src/lib/server/exportRetention");
+const { pruneExportJobs } = await import("../src/lib/server/exportRetention");
+const { collectUnusedAssets } = await import('../src/lib/server/assetGc');
 const { forgetPageHistory } = await import("../src/lib/server/stepUndo");
 
 db.insert(users).values({ id: "editor", username: "editor", role: "admin", passwordHash: "x", createdAt: 1 }).run();
@@ -75,7 +76,7 @@ test("editor hot path keeps current pages fast, polls jobs, and drops finished u
   const kept = createJob("chapter", "export", { format: "jpg", draft: true, quality: 80, includeMetadata: true });
   updateJob(kept, "completed", { artifact: newZip, filename: "new.zip" });
   const removed = pruneExportJobs(sqlite, { episodeId: "chapter", keepJobId: kept });
-  unlinkAssetFiles(unreferencedAssets(sqlite, removed.hashes));
+  await collectUnusedAssets({ minAgeMs: 0 });
   const exports = listJobs("chapter").filter((job) => job.kind === "export");
   assert.deepEqual(exports.map((job) => job.id), [kept]);
   assert.deepEqual(exports[0].payload, { format: "jpg", draft: true, quality: 80, includeMetadata: true, censored: false });

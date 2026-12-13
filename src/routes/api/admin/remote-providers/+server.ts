@@ -3,6 +3,7 @@ import type { RequestHandler } from './$types';
 import { parseOpenAiModelList } from '$lib/cliModelLists';
 import { REMOTE_PROVIDERS } from '$lib/remoteProviders';
 import { envVar } from '$lib/server/envFile';
+import { allowedProbeKeyEnv, redactSecret } from '$lib/server/envKeyPolicy';
 import { fail, messageOf, requireManageUsers, requireUser, statusOf } from '$lib/server/http';
 import { normalizeHttpBase } from '$lib/server/modelConnection';
 import { openaiListModels } from '$lib/server/openaiHttp';
@@ -13,23 +14,7 @@ import { openaiListModels } from '$lib/server/openaiHttp';
  */
 const PROBE_TIMEOUT_MS = 8000;
 
-/**
- * Probe keys are sent as Bearer tokens to a URL the operator types. Allow catalog
- * names and ordinary key variables, and refuse the app's own secrets.
- */
-const BLOCKED_PROBE_KEY = /SECRET|PASSWORD|SESSION|DATABASE|COOKIE|^SCAN_/;
-
-function allowedProbeKeyEnv(name: string): boolean {
-	if (!name) return true;
-	if (!/^[A-Z][A-Z0-9_]*$/.test(name) || BLOCKED_PROBE_KEY.test(name)) return false;
-	if (/_(API_KEY|KEY|TOKEN)$/.test(name)) return true;
-	return REMOTE_PROVIDERS.some((item) => item.apiKeyEnv === name);
-}
-
-/** The secret lives in `.env` and travels only in the Authorization header; scrub it from echoes. */
-function redactKey(text: string, apiKey: string): string {
-	return apiKey ? text.split(apiKey).join('[redacted]') : text;
-}
+const redactKey = redactSecret;
 
 /** `openaiListModels` reports non-2xx as `HTTP <status>`; keep the number for the UI badge. */
 function httpStatusOf(e: unknown): number | undefined {

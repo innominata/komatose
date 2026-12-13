@@ -16,6 +16,7 @@ import { managedModelStatus, operateManagedModel, waitManagedOperation } from '.
 import { findRegistryRow, listRegistryRows } from './modelRegistryStore';
 import { ocrWorkerStatus, retireOcrWorker } from './ocr';
 import { stopTranslationRuntime, translationWorkerStatus } from './translationRuntime';
+import { readerTrainingWorker, stopReaderTraining } from './readerTraining';
 
 export type GpuReleaseResult = { stopped: string[]; errors: string[] };
 
@@ -23,10 +24,12 @@ export function gpuWorkerRows(): GpuWorkerRow[] {
 	const cleaning = workflowWorkerStatus();
 	const ocr = ocrWorkerStatus();
 	const translation = translationWorkerStatus();
+	const reader = readerTrainingWorker();
 	return [
 		{ id: 'cleaning-worker', label: 'Cleaning worker', running: cleaning.running, pid: cleaning.pid },
 		{ id: 'ocr-worker', label: 'OCR worker', running: ocr.running, pid: ocr.pid },
 		{ id: 'translation-worker', label: 'Translation worker', running: translation.running, pid: translation.pid, detail: translation.detail },
+		{ id: 'reader-training', label: 'Font reader training', running: reader.running, pid: reader.pid },
 	];
 }
 
@@ -132,6 +135,11 @@ async function stopTracked(service: GpuServiceRef): Promise<boolean> {
 	if (service.id === 'translation-worker') {
 		if (!translationWorkerStatus().running) return false;
 		await stopTranslationRuntime();
+		return true;
+	}
+	if (service.id === 'reader-training') {
+		if (!readerTrainingWorker().running) return false;
+		await stopReaderTraining();
 		return true;
 	}
 	throw Object.assign(new Error('Unknown model'), { status: 400 });

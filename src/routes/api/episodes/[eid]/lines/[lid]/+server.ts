@@ -21,6 +21,8 @@ import { broadcast } from "$lib/server/realtime";
 import { getDoc, putDoc, rejectPendingSuggestions } from "$lib/server/workflowStore";
 import { copiesBox } from "$lib/maskRegions";
 import { fitRegion } from "$lib/server/workflowService";
+import { MANUAL_ORIGIN } from "$lib/textOrigin";
+import { setTextOrigin } from "$lib/server/textOrigin";
 import type { RegionData } from "$lib/workflow";
 import type { RequestHandler } from "./$types";
 
@@ -146,6 +148,12 @@ export const PATCH: RequestHandler = async ({ locals, params, request }) => {
       ("source" in body && body.source !== existing.source)
     )
       patch.status = body.status === "approved" ? "approved" : "needs_work";
+    // Text typed here is a person's. A reformat that keeps the words (sentence case)
+    // may name the text's existing origin instead.
+    const origin: { source?: string; body?: string } = {};
+    for (const [key, by] of [["source", "sourceBy"], ["body", "bodyBy"]] as const)
+      if (key in body && body[key] !== existing[key])
+        origin[key] = typeof body[by] === "string" && body[by].length <= 200 ? body[by] : MANUAL_ORIGIN;
     const result = await db
       .update(lines)
       .set(patch)
@@ -156,6 +164,7 @@ export const PATCH: RequestHandler = async ({ locals, params, request }) => {
         ),
       );
     if (!result.changes) return fail(409, "This line changed during saving");
+    setTextOrigin(existing.id, origin);
     const updated = await db
       .select()
       .from(lines)

@@ -1,11 +1,11 @@
 import { isSourceSuggestion, suggestionMatchesLine } from "../regionAi";
 import { normalizeTranslation } from "../translationText";
-import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { link, mkdir, readFile, unlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { sqlite } from "./db";
 import { DATA_DIR } from "./paths";
-import { broadcast } from "./realtime";
+import { broadcast, withDeferredBroadcasts } from "./realtime";
 import { pageArtwork, type PageData, type WorkflowDoc } from "../workflow";
 import {toLine} from './queries';
 
@@ -99,10 +99,11 @@ export function putDoc<T>(
       return getDoc<T>(id,data);
     })();
   }
-  const result = sqlite.transaction(() => {
-    const row = sqlite
-      .prepare("SELECT * FROM workflow_docs WHERE id=?")
-      .get(id) as Stored | undefined;
+  const result = withDeferredBroadcasts(() =>
+    sqlite.transaction(() => {
+      const row = sqlite
+        .prepare("SELECT * FROM workflow_docs WHERE id=?")
+        .get(id) as Stored | undefined;
     const current = getDoc(id, {});
     if (!Number.isInteger(expected) || current.revision !== expected)
       throw new WorkflowError(
@@ -173,7 +174,8 @@ export function putDoc<T>(
         .run(episodeId, id, revision, JSON.stringify(next), Date.now());
     }
     return getDoc<T>(id, data);
-  })();
+  })(),
+  );
   if (episodeId)
     broadcast(episodeId, {
       type: "workflow:changed",
@@ -218,11 +220,32 @@ export function episodeOwnsAsset(episodeId: string, hash: string): boolean {
 }
 export async function storeAsset(bytes: Buffer) {
   const id = hash(bytes);
-  await mkdir(join(DATA_DIR, "workflow", "assets"), { recursive: true });
+  const dir = join(DATA_DIR, "workflow", "assets");
+  const target = assetPath(id);
+  await mkdir(dir, { recursive: true });
+  const tmp = join(dir, `.tmp-${id}-${process.pid}-${randomBytes(4).toString("hex")}`);
+  await writeFile(tmp, bytes);
   try {
-    await writeFile(assetPath(id), bytes, { flag: "wx" });
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    for (;;) {
+      try {
+        await link(tmp, target);
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        try {
+          const now = new Date();
+          // Reused assets are in flight too. Protect them during the collector's
+          // grace period until the caller commits its database reference.
+          await utimes(target, now, now);
+          break;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          // The collector moved the old orphan aside; link our temp file into place.
+        }
+      }
+    }
+  } finally {
+    await unlink(tmp).catch(() => {});
   }
   return id;
 }

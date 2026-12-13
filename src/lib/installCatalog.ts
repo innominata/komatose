@@ -125,6 +125,17 @@ export const INSTALL_TARGETS: InstallTarget[] = [
 		unlocks: 'translate, describe, proofread',
 	},
 
+	{
+		id: 'qwen4-35b-a3b',
+		group: 'chat',
+		label: 'Qwen 4 35B A3B · chat and vision',
+		summary:
+			'Mixture-of-experts chat model with vision (3B active), unsloth UD-IQ4_XS GGUF + vision projector. Its experts run on the CPU (--cpu-moe), so it needs little VRAM but about 32 GB of system memory. Needs a llama.cpp build with Qwen 4 support.',
+		diskBytes: 32_935_823_904,
+		memoryBytes: 6 * GB,
+		unlocks: 'translate, describe, proofread',
+	},
+
 	// --- Text detection -------------------------------------------------------
 	{
 		id: 'rtdetr',
@@ -287,6 +298,36 @@ export const INSTALL_TARGETS: InstallTarget[] = [
 		unlocks: 'dedicated JP/KO→EN translation',
 	},
 	{
+		id: 'hy-mt3-7b-q4',
+		group: 'translate',
+		label: 'Hy-MT3 7B Q4',
+		summary:
+			'Tencent Hy-MT3 7B Japanese/Korean → English translator (mradermacher imatrix IQ4_XS GGUF, served by llama-server).',
+		diskBytes: 4_167_996_000,
+		memoryBytes: 5.5 * GB,
+		unlocks: 'dedicated JP/KO→EN translation',
+	},
+	{
+		id: 'hy-mt3-30b-a3b-q4',
+		group: 'translate',
+		label: 'Hy-MT3 30B-A3B Q4',
+		summary:
+			'Tencent Hy-MT3 30B-A3B mixture-of-experts translator, Japanese/Korean → English (mradermacher imatrix IQ4_XS GGUF). Expert weights stay in system RAM (about 15 GB), so the GPU needs only a few GB.',
+		diskBytes: 16_099_902_688,
+		memoryBytes: 3.5 * GB,
+		unlocks: 'dedicated JP/KO→EN translation',
+	},
+	{
+		id: 'kanana-2-30b-a3b-q4',
+		group: 'translate',
+		label: 'Kanana 2 30B-A3B Q4',
+		summary:
+			'Kakao Kanana 2 30B-A3B instruct, a Korean/English mixture-of-experts chat model used as a Korean → English translator (Q4_K_M GGUF by deul; no Q2 is published). Expert weights stay in system RAM (about 17 GB), so the GPU needs only a few GB. Kanana license.',
+		diskBytes: 18_596_926_752,
+		memoryBytes: 3.5 * GB,
+		unlocks: 'dedicated KO→EN translation',
+	},
+	{
 		id: 'imsbee-ko-en-translator',
 		group: 'translate',
 		label: 'Imsbee Ko→En Translator',
@@ -405,6 +446,28 @@ export const INSTALL_TARGETS: InstallTarget[] = [
 		memoryBytes: 13 * GB,
 		requires: ['env-workflow'],
 		unlocks: 'comparing a second editor family in Clean',
+	},
+	{
+		id: 'qwen-image-2.1-turbo',
+		group: 'image-edit',
+		label: 'Qwen Image 2.1 Turbo',
+		summary:
+			'Qwen 7B distilled instruction editor (Q8_0), with the Qwen-Image 2.1 BF16 VAE and Qwen3-VL 8B encoder + vision projector. 8-step turbo schedule.',
+		diskBytes: 7_640_860_480 + 675_509_688 + 5_027_784_800 + 1_159_029_824,
+		memoryBytes: 16 * GB,
+		requires: ['env-workflow'],
+		unlocks: 'fast 8-step artwork editing in Clean',
+	},
+	{
+		id: 'fibo-2.0-edit-turbo',
+		group: 'image-edit',
+		label: 'Fibo 2.0 Edit Turbo',
+		summary:
+			'Bria AI 8B distilled editor (Q8_0), with the FLUX.2 VAE and Qwen3-VL 4B encoder + vision projector. 4-step CFG-free edits. CC BY-NC 4.0 license.',
+		diskBytes: 8_752_349_664 + 336_211_292 + 4_280_406_144 + 836_180_256,
+		memoryBytes: 16 * GB,
+		requires: ['env-workflow'],
+		unlocks: 'fast 4-step artwork editing in Clean',
 	},
 
 	// --- Inpainting -----------------------------------------------------------

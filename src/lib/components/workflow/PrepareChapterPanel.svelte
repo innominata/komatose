@@ -86,6 +86,15 @@
     pre: images.some((img) => img.role === "pre-credits"),
     post: images.some((img) => img.role === "post-credits"),
   });
+  /** Series upload processing: the changed value with the others as saved. */
+  function saveUploads(change: { sizing?: string; maxHeight?: number; upscale?: string }) {
+    const sizing = "sizing" in change ? change.sizing : preferences.uploadSlice?.sizing ?? "";
+    onsaveseriesprefs({ uploadProcessing: {
+      sizing,
+      maxHeight: sizing === "custom" ? change.maxHeight ?? preferences.uploadSlice?.maxHeight ?? 2500 : undefined,
+      upscale: "upscale" in change ? change.upscale : preferences.uploadUpscale ? String(preferences.uploadUpscale) : "",
+    } });
+  }
 
 </script>
 
@@ -258,6 +267,31 @@
         ></select
       ></label
     >
+    <h3>Uploads</h3>
+    <label>Slice new pages to<select value={preferences.uploadSlice?.sizing ?? ""} disabled={!canUpload || busy}
+      data-find="upload-slice"
+      onchange={(e) => saveUploads({ sizing: e.currentTarget.value, maxHeight: e.currentTarget.value === "custom" ? preferences.uploadSlice?.maxHeight ?? 2500 : undefined })}>
+      <option value="">Off: one page per file</option>
+      <option value="pages">Normal pages (1.5 × width)</option>
+      <option value="2500">2,500 px</option>
+      <option value="4000">4,000 px</option>
+      <option value="custom">Custom height</option>
+      <option value="strips">Tall strips (16,000 px)</option>
+    </select></label>
+    {#if preferences.uploadSlice?.sizing === "custom"}
+      <label>Page height (px)<input type="number" min="200" max="16000" step="1" value={preferences.uploadSlice.maxHeight ?? 2500}
+        disabled={!canUpload || busy}
+        onchange={(e) => validSliceHeight(Number(e.currentTarget.value)) && saveUploads({ sizing: "custom", maxHeight: Number(e.currentTarget.value) })} /></label>
+    {/if}
+    <label>Then upscale<select value={preferences.uploadUpscale ? String(preferences.uploadUpscale) : ""} disabled={!canUpload || busy}
+      data-find="upload-upscale"
+      onchange={(e) => saveUploads({ upscale: e.currentTarget.value })}>
+      <option value="">Off</option>
+      <option value="1">Clean up only (same size)</option>
+      <option value="2">×2</option>
+      <option value="4">×4</option>
+    </select></label>
+    <p>Applies to image files uploaded from now on. New pages are joined and cut at gaps between panels, as Reslice strips does, then upscaled; a fixed height is the page height after upscaling.</p>
   </div>
   {/if}
   {#if section === "full" || section === "defaults"}

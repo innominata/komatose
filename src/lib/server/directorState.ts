@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { sqlite } from './db';
 import { directorEvent } from './directorAudit';
 import { broadcast, withDeferredBroadcasts } from './realtime';
@@ -55,25 +56,82 @@ function comparable(snapshot: PageSnapshot) {
   };
 }
 
-export function pageFingerprint(episodeId: string, imageId: string): string {
+/**
+ * Director runs a page's cleaning and its text work (proofread, types, translation,
+ * fitting) in separate lanes at the same time. Each lane guards its edits against
+ * changes to what it depends on, and ignores the other lane's edits.
+ */
+export type DirectorLane = 'text' | 'clean';
+const laneStore = new AsyncLocalStorage<DirectorLane>();
+export function inDirectorLane<T>(lane: DirectorLane, fn: () => T): T {
+  return laneStore.run(lane, fn);
+}
+/** Page fields only cleaning writes: the working artwork and its mask and bookkeeping. */
+const CLEANING_PAGE_FIELDS = ['cleaned', 'cleanBase', 'previousArtwork', 'mask', 'maskDiagnostics', 'strokes',
+  'expansion', 'cleanMethod', 'cleanFinish', 'cleanFinishes', 'cleanDurationMs', 'backend', 'directorCleaning',
+  'pendingCleanRegions', 'placedAssets', 'contentApprovals'];
+/** Region fields cleaning reads: where to clean, and whether to. */
+const CLEANING_REGION_FIELDS = ['polygon', 'renderEnabled', 'locked', 'detectionKind', 'boxed'];
+
+/**
+ * Digest of the page Director must see unchanged before saving an edit. Inside a lane it
+ * covers only what that lane depends on: the cleaning lane sees region geometry and the
+ * artwork, the text lane everything but the artwork. Outside a lane it covers the page.
+ */
+export function pageFingerprint(episodeId: string, imageId: string, lane: DirectorLane | undefined = laneStore.getStore()): string {
   const snap = snapshotPage(episodeId, imageId);
-  const content = { image: { filename:snap.image.filename, updatedAt:snap.image.updated_at, caption:snap.image.caption, pageNumber:snap.image.page_number },
+  const image = { filename:snap.image.filename, updatedAt:snap.image.updated_at, caption:snap.image.caption, pageNumber:snap.image.page_number };
+  const docData = (doc: Doc) => {
+    const {completed:_done,cleanApproved:_clean,maskApproved:_mask,geometryApproved:_geometry,thumbnail:_thumb,thumbnailAt:_thumbAt,directorUnresolved:_unresolved,...data}=JSON.parse(doc.data);
+    return data as Row;
+  };
+  const pick = (data: Row, keys: string[]) => Object.fromEntries(keys.map(key => [key, data[key] ?? null]));
+  const omit = (data: Row, keys: string[]) => Object.fromEntries(Object.entries(data).filter(([key]) => !keys.includes(key)));
+  const content = lane === 'clean' ? {
+    image: { filename:image.filename, updatedAt:image.updatedAt },
+    lines: snap.lines.map(line => ({ id:line.id, box:[line.x, line.y, line.w, line.h], ignored:line.source_state === 'ignored' })),
+    docs: snap.docs.map(doc => ({ id:doc.id, data: doc.id.startsWith('page:') ? docData(doc) : pick(docData(doc), CLEANING_REGION_FIELDS) })),
+  } : {
+    image,
     lines:snap.lines.map(line => { const {status:_status,...data}=lineValues(line); return {id:line.id,...data}; }),
-    docs:snap.docs.map(doc => {
-      const {completed:_done,cleanApproved:_clean,maskApproved:_mask,geometryApproved:_geometry,thumbnail:_thumb,thumbnailAt:_thumbAt,directorUnresolved:_unresolved,...data}=JSON.parse(doc.data);
-      return {id:doc.id,data};
-    }) };
+    docs:snap.docs.map(doc => ({ id:doc.id, data: lane === 'text' && doc.id.startsWith('page:') ? omit(docData(doc), CLEANING_PAGE_FIELDS) : docData(doc) })),
+  };
   // Machine evidence is independent of human approval and completion.
   return createHash('sha256').update(JSON.stringify(content)).digest('hex');
 }
 
+/**
+ * Director edits to one page take turns. Each records the page before and after it, and
+ * undo needs those records to chain: two lanes' edits must not interleave.
+ */
+const pageTurns = new Map<string, Promise<unknown>>();
+/** Pages whose turn the current call already holds: a nested edit runs inside it. */
+const heldTurns = new AsyncLocalStorage<Set<string>>();
+async function pageTurn<T>(imageId: string, fn: () => Promise<T>): Promise<T> {
+  const held = heldTurns.getStore();
+  if (held?.has(imageId)) return fn();
+  const previous = pageTurns.get(imageId) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>(resolve => { release = resolve; });
+  const tail = previous.then(() => mine);
+  pageTurns.set(imageId, tail);
+  await previous.catch(() => {});
+  try { return await heldTurns.run(new Set([...(held ?? []), imageId]), fn); }
+  finally {
+    release();
+    if (pageTurns.get(imageId) === tail) pageTurns.delete(imageId);
+  }
+}
+
 /** Journal before asynchronous work so a crash after saving content remains undoable. */
 export async function auditedDirectorOperation<T>(runId:string,episodeId:string,imageId:string,label:string,fn:()=>Promise<T>|T):Promise<T> {
-  const before=snapshotPage(episodeId,imageId);
-  const id=Number(sqlite.prepare('INSERT INTO director_operations(run_id,episode_id,image_id,label,before_json) VALUES(?,?,?,?,?)')
-    .run(runId,episodeId,imageId,label,JSON.stringify(before)).lastInsertRowid);
-  try { return await fn(); }
-  finally { finishDirectorOperation(id); }
+  return pageTurn(imageId, async () => {
+    const before=snapshotPage(episodeId,imageId);
+    const id=Number(sqlite.prepare('INSERT INTO director_operations(run_id,episode_id,image_id,label,before_json) VALUES(?,?,?,?,?)')
+      .run(runId,episodeId,imageId,label,JSON.stringify(before)).lastInsertRowid);
+    try { return await fn(); }
+    finally { finishDirectorOperation(id); }
+  });
 }
 function finishDirectorOperation(id:number) {
   sqlite.transaction(()=>{
@@ -145,6 +203,9 @@ export function undoDirectorChange(episodeId: string, changeId: number): void {
         }
         sqlite.prepare(`UPDATE lines SET ${assignments},updated_at=? WHERE id=? AND episode_id=?`)
           .run(...lineFields.map(field => row[field] ?? null), Date.now(), row.id, episodeId);
+        // Who wrote the text comes back with it; snapshots from before it was kept have none.
+        if (typeof row.source_by === 'string' && typeof row.body_by === 'string')
+          sqlite.prepare('UPDATE lines SET source_by=?,body_by=? WHERE id=? AND episode_id=?').run(row.source_by, row.body_by, row.id, episodeId);
       }
       const beforeDocs = new Map<string, Doc>((before.docs as Doc[]).map(doc => [doc.id, doc]));
       for (const doc of current.docs) {

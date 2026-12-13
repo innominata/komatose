@@ -49,7 +49,16 @@ export function describeGpuCommand(cmdline: string): GpuCommandInfo {
 		return { label: friendly || `.venv-${venv[1]}`, detail: `.venv-${venv[1]}`, kind: 'venv', own: true };
 	}
 	if (/(^|\/)sd-server(\s|$)/.test(cmdline)) {
-		return { label: /qwen-image-edit/i.test(cmdline) ? 'Qwen-Image-Edit' : 'Image editor', kind: 'edit', own: true };
+		const label = /qwen-image-2\.1-turbo/i.test(cmdline)
+			? 'Qwen Image 2.1 Turbo'
+			: /fibo-2\.0-edit-turbo|fibo2_edit_turbo/i.test(cmdline)
+				? 'Fibo 2.0 Edit Turbo'
+				: /flux-3-image-klein|flux3-image-klein/i.test(cmdline)
+					? 'FLUX 3 Image Klein'
+					: /qwen-image-edit/i.test(cmdline)
+						? 'Qwen-Image-Edit'
+						: 'Image editor';
+		return { label, kind: 'edit', own: true };
 	}
 	if (/(^|\/)llama-server(\s|$)/.test(cmdline)) {
 		const alias = arg(cmdline, ['-a', '--alias']);

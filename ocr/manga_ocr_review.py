@@ -6,7 +6,8 @@ import io
 import json
 import os
 import re
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 from pathlib import Path
 
 
@@ -47,6 +48,8 @@ def main():
     processor = AutoImageProcessor.from_pretrained(model_dir, local_files_only=True)
     tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
 
+    infer_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def reply(self, status, data):
             body = json.dumps(data, ensure_ascii=False).encode()
@@ -77,13 +80,14 @@ def main():
                     return
                 req = json.loads(self.rfile.read(size))
                 image = Image.open(io.BytesIO(base64.b64decode(req["image"], validate=True)))
-                image = image.convert("L").convert("RGB")
                 if image.width * image.height > 20_000_000:
                     raise ValueError("Crop exceeds 20 megapixels")
-                pixels = processor(image, return_tensors="pt").pixel_values.to(device)
-                with torch.inference_mode():
-                    ids = model.generate(pixels, max_length=300)[0].cpu()
-                text = post_process(tokenizer.decode(ids, skip_special_tokens=True))
+                image = image.convert("L").convert("RGB")
+                with infer_lock:
+                    pixels = processor(image, return_tensors="pt").pixel_values.to(device)
+                    with torch.inference_mode():
+                        ids = model.generate(pixels, max_length=300)[0].cpu()
+                    text = post_process(tokenizer.decode(ids, skip_special_tokens=True))
                 self.reply(200, {"source": text})
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -91,7 +95,7 @@ def main():
                 self.reply(500, {"error": str(exc)[:1000]})
 
     print(f"Manga OCR ready on {device}", flush=True)
-    HTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
 
 
 if __name__ == "__main__":

@@ -29,8 +29,15 @@ function room(episodeId: string): Set<Client> {
 	return set;
 }
 
+function removeClient(client: Client) {
+	const set = rooms.get(client.episodeId);
+	if (!set) return;
+	set.delete(client);
+	if (set.size === 0) rooms.delete(client.episodeId);
+}
+
 function dropClient(client: Client, code = 4003, reason = 'revoked') {
-	room(client.episodeId).delete(client);
+	removeClient(client);
 	if (client.ws.readyState === 1 || client.ws.readyState === 0) {
 		client.ws.close(code, reason);
 	}
@@ -151,12 +158,39 @@ type UpgradeServer = {
 	): unknown;
 };
 
+function isAllowedWsOrigin(req: IncomingMessage): boolean {
+	const origin = req.headers.origin;
+	if (!origin) return true;
+	try {
+		const parsed = new URL(origin);
+		const host = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() || req.headers.host || '';
+		if (host && parsed.host.toLowerCase() === host.toLowerCase()) return true;
+		const trusted = (process.env.SCAN_TRUSTED_ORIGINS || '')
+			.split(',')
+			.map((s) => s.trim().toLowerCase())
+			.filter(Boolean);
+		if (trusted.includes(parsed.origin.toLowerCase())) return true;
+		if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') {
+			const port = String(process.env.PORT || 3847);
+			if (parsed.port === port || parsed.port === '5173') return true;
+		}
+		return false;
+	} catch {
+		return false;
+	}
+}
+
 export function attachWss(server: UpgradeServer) {
 	const wss = new WebSocketServer({ noServer: true });
 
 	server.on('upgrade', (req: IncomingMessage, socket, head) => {
 		const url = req.url || '';
 		if (!url.startsWith('/ws')) return;
+		if (!isAllowedWsOrigin(req)) {
+			socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+			socket.destroy();
+			return;
+		}
 		wss.handleUpgrade(req, socket, head, (ws) => {
 			wss.emit('connection', ws, req);
 		});
@@ -177,22 +211,23 @@ export function attachWss(server: UpgradeServer) {
 		}
 		const client: Client = { ws, user, episodeId, seriesId: episode.seriesId, sessionId };
 		room(episodeId).add(client);
-		ws.send(JSON.stringify({ type: 'presence', users: presenceUsers(episodeId) } satisfies WsEvent));
 		emitPresence(episodeId);
 
 		const recheck = setInterval(() => {
-			void clientStillAllowed(client).then((ok) => {
-				if (!ok) dropClient(client, 4003, 'revoked');
-			});
+			void clientStillAllowed(client)
+				.then((ok) => {
+					if (!ok) dropClient(client, 4003, 'revoked');
+				})
+				.catch(() => {});
 		}, RECHECK_MS);
 		ws.on('close', () => {
 			clearInterval(recheck);
-			room(episodeId).delete(client);
+			removeClient(client);
 			emitPresence(episodeId);
 		});
 		ws.on('error', () => {
 			clearInterval(recheck);
-			room(episodeId).delete(client);
+			removeClient(client);
 		});
 	});
 

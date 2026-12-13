@@ -43,6 +43,8 @@ export type DirectorModelCall = <T>(
   data: unknown,
   images: Buffer[],
   schema: any,
+  /** Kept in the log with the request and never sent: which regions it covers, its strip. */
+  log?: Record<string, unknown>,
 ) => Promise<T>;
 export function directorModel(
   selected: TaskEngine,
@@ -55,6 +57,7 @@ export function directorModel(
     data: unknown,
     images: Buffer[],
     schema: any,
+    log?: Record<string, unknown>,
   ): Promise<T> => {
     let last: unknown;
     let failedModel: TaskEngine | undefined;
@@ -125,6 +128,7 @@ export function directorModel(
             model,
             attempt,
             candidate,
+            ...log,
             input: ctx ? await directorTraceValue(input, ctx.runId) : undefined,
           });
           const output = await executeModelTask(row, "director", input, {

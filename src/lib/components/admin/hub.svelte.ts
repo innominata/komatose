@@ -642,6 +642,7 @@ export const OP_TASK: Partial<Record<ProviderOperation, AdminTask['id']>> = {
 
 const TARGET_TASKS: Record<string, AdminTask['id'][]> = {
 	'qwen3.8-27b': ['translate', 'describe', 'review', 'proofread'],
+	'qwen4-35b-a3b': ['translate', 'describe', 'review', 'proofread'],
 	rtdetr: ['detect'],
 	ctd: ['detect', 'mask'],
 	'sam-ts-l': ['detect', 'mask'],
@@ -655,6 +656,9 @@ const TARGET_TASKS: Record<string, AdminTask['id'][]> = {
 	'cat-translate-7b-q4': ['translate'],
 	'hy-mt2-manga-v5': ['translate'],
 	'hy-mt2-7b-q4': ['translate'],
+	'hy-mt3-7b-q4': ['translate'],
+	'hy-mt3-30b-a3b-q4': ['translate'],
+	'kanana-2-30b-a3b-q4': ['translate'],
 	'imsbee-ko-en-translator': ['translate'],
 	'opus-mt-ja-en': ['translate'],
 	'shisa-v2.1-qwen3-8b-q4': ['translate'],
@@ -666,6 +670,8 @@ const TARGET_TASKS: Record<string, AdminTask['id'][]> = {
 	'qwen-image-edit-2511-q3': ['clean'],
 	'qwen-image-edit-2511-q2': ['clean'],
 	'flux-3-image-klein': ['clean'],
+	'qwen-image-2.1-turbo': ['clean'],
+	'fibo-2.0-edit-turbo': ['clean'],
 	aot: ['clean'],
 	'lama-manga': ['clean'],
 };
@@ -722,6 +728,7 @@ export function listEntries(data: HubData | null): ListEntry[] {
 	for (const target of INSTALL_TARGETS) {
 		if (target.id.startsWith('env-') || rowIds.has(target.id)) continue;
 		if (target.id === 'qwen3.8-27b' && superseded.has('qwen3.8-27b-q4')) continue;
+		if (target.id === 'qwen4-35b-a3b' && superseded.has('qwen4-35b-a3b-q4')) continue;
 		if (target.id === 'qwen3-vl-8b' && superseded.has('qwen3-vl-8b')) continue;
 		const install = installFor(data, target.id);
 		out.push({

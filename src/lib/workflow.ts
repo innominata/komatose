@@ -215,6 +215,14 @@ export type Preferences = {
    * score. For art RT-DETR mistakes for speech bubbles (round white faces and eyes).
    */
   rtdetrNeedsSecondOpinion?: boolean;
+  /**
+   * Series setting: cut newly uploaded pages to this size (as Reslice strips does), for
+   * strips that arrive in arbitrary lengths. Unset leaves each uploaded file one page.
+   * Fixed heights are the page height after `uploadUpscale`.
+   */
+  uploadSlice?: { sizing: import("./reslice").ResliceSizing; maxHeight?: number };
+  /** Series setting: upscale newly uploaded pages (after slicing). 1 cleans up at the same size. */
+  uploadUpscale?: 1 | 2 | 4;
   /** Create regions for lettering that is already English. Off unless the chapter turns it on. */
   transcribeEnglish?: boolean;
   /**
@@ -397,6 +405,8 @@ export type DetectionProvenance = {
   cls?: string;
 };
 export type RegionData = {
+  /** Director's size check fitted the region to its lettering: [x, y, w, h] it set. */
+  directorFittedBox?: [number, number, number, number];
   geometryFrameId?: string;
   /** Bounds retained with a projected history entry; used when undoing old geometry. */
   historyBounds?: { x: number; y: number; w: number; h: number };
@@ -467,6 +477,8 @@ export const MASK_GROW_MIN = 1;
 export const MASK_GROW_MAX = 50;
 export const MASK_GROW_DEFAULT = 10;
 export type PageData = {
+  /** Regions Director removed as artwork, so detection and coverage do not add them again. */
+  directorRemovedArtwork?: { box: [number, number, number, number]; evidence: string; runId: string }[];
   placedAssets?: import("./cleanAssets").PlacedAsset[];
   geometryFrameId?: string;
   sourcePageIds?: string[];
@@ -485,7 +497,9 @@ export type PageData = {
   /** Newly detected regions still needing removal from the working artwork. */
   pendingCleanRegions?: string[];
   /** Verified regional cleaning survives retries while source/artwork/geometry match. */
-  directorCleaning?: {raw:string;artwork:string;regions:Record<string,{geometry:string;method:string;bubbleToolsOnly?:boolean}>};
+  directorCleaning?: {raw:string;artwork:string;regions:Record<string,{geometry:string;method:string;bubbleToolsOnly?:boolean;
+    /** A balloon the editor cleaned as the last resort after LaMa, inside the lettering only: not a legacy editor clean to undo. */
+    balloonEditorFallback?:boolean}>};
   /** Artwork the restore brush paints from; pinned across restore strokes after an inpaint. */
   previousArtwork?: string;
   mask?: string;
@@ -509,6 +523,13 @@ export type PageData = {
   cleanDurationMs?: number;
   backend?: string;
   dpi?: number;
+  /**
+   * Where Director deleted regions (guessed, or artwork boxed as text) that cleaning may
+   * already have painted over: the next clean restores the original there.
+   */
+  directorGoneBoxes?: [number, number, number, number][];
+  /** How many times Upscale pages enlarged the page: models are shown it at its original size. */
+  upscaled?: number;
   /** Stamp of the page when that step was marked complete. A later edit no longer matches. */
   completed?: Partial<Record<PageStep, string>>;
 };

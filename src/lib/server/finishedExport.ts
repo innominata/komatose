@@ -13,7 +13,8 @@ import {
   preferences,
 } from "./workflowService";
 import { createJob, updateJob, pageResult } from "./jobs";
-import { exportJobPayload, pruneExportJobs, unlinkAssetFiles, unreferencedAssets } from "./exportRetention";
+import { exportJobPayload, pruneExportJobs } from "./exportRetention";
+import { scheduleAssetCollection } from './assetGc';
 import { textMatrix } from "./typesetting";
 import { psdTextWarp, warpPad } from "../textWarp";
 import { activeEffects, effectsReach, psdEffects, psdPatternUuid } from "../textEffects";
@@ -820,7 +821,7 @@ export function startExport(snapshot: ExportSnapshot, retryId?: string) {
         });
         const removed = pruneExportJobs(sqlite, { episodeId: snapshot.episode.id, keepJobId: id });
         for (const dropped of removed.jobIds) exportRuntime.__scanExportSnapshots!.delete(dropped);
-        unlinkAssetFiles(unreferencedAssets(sqlite, removed.hashes.filter((hash) => hash !== artifact)));
+        scheduleAssetCollection();
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         updateJob(
@@ -858,7 +859,8 @@ function psdStyleRuns(layout: FittedLayout, base: Record<string, unknown>) {
         ...(c.outline ? { strokeColor: rgb(c.outline) } : {}),
         ...(c.emphasis ? { fauxBold: c.emphasis === "bold", fauxItalic: c.emphasis === "italic" } : {}),
         tracking: (layout.style.tracking ?? 0) + (c.tracking ?? 0),
-        baselineShift: c.baselineShift ?? 0,
+        // Match the renderer: character shifts shrink with the region during autofit.
+        baselineShift: (c.baselineShift ?? 0) * (layout.size / (layout.style.size || layout.size)),
         horizontalScale: (c.horizontalScale ?? 100) / 100,
         verticalScale: (c.verticalScale ?? 100) / 100,
       };

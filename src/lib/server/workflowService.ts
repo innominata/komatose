@@ -1,3 +1,5 @@
+import { MAX_SLICE_HEIGHT, MIN_SLICE_HEIGHT, validSliceHeight, type ResliceSizing } from "../reslice";
+import { suggestionOrigin } from "../textOrigin";
 import { charRunFonts } from "../charStyles";
 import { directorUnresolvedNote } from "../directorNotes";
 import { censorDocId, type CensorData } from "../censor";
@@ -197,6 +199,9 @@ export function preferences(episodeId: string, seriesId: string): Preferences {
     detectorSetup: s.detectorSetup ?? c.detectorSetup,
     detectConf: s.detectConf ?? c.detectConf,
     regionKinds: s.regionKinds,
+    // Series only.
+    uploadSlice: s.uploadSlice,
+    uploadUpscale: s.uploadUpscale,
     style: { ...s.style },
     styles: Object.fromEntries(
       styleKeys({ regionKinds: s.regionKinds, styles: s.styles }).map(
@@ -510,6 +515,31 @@ export function saveSeriesReadingPreferences(
   for (const chapter of chapters)
     broadcast(chapter.id, { type: "workflow:changed", id: doc.id, revision: doc.revision });
   return doc;
+}
+
+/**
+ * Series processing for new uploads: slice to a page size, then upscale. Each is off when
+ * unset. A fixed slice height is the final page height, after upscaling.
+ */
+export function saveSeriesUploadProcessing(
+  seriesId: string,
+  expectedRevision: number,
+  input: { sizing?: unknown; maxHeight?: unknown; upscale?: unknown },
+) {
+  const sizing = input.sizing === "" || input.sizing == null ? undefined : input.sizing;
+  if (sizing !== undefined && (typeof sizing !== "string" || !["pages", "strips", "custom", "2500", "4000"].includes(sizing)))
+    throw new WorkflowError("Choose normal pages, 2,500 px, 4,000 px, a custom height or tall strips");
+  const maxHeight = sizing === "custom" ? Number(input.maxHeight) : undefined;
+  if (sizing === "custom" && !validSliceHeight(maxHeight))
+    throw new WorkflowError(`Choose a whole-number slice height from ${MIN_SLICE_HEIGHT} to ${MAX_SLICE_HEIGHT}px`);
+  const upscale = input.upscale === "" || input.upscale == null ? undefined : Number(input.upscale);
+  if (upscale !== undefined && ![1, 2, 4].includes(upscale)) throw new WorkflowError("Upscale by 1, 2 or 4, or leave it off");
+  const current = getDoc<Partial<Preferences>>(`series:${seriesId}`, {});
+  return putDoc(null, current.id, {
+    ...current.data,
+    uploadSlice: sizing ? { sizing: sizing as ResliceSizing, ...(maxHeight ? { maxHeight } : {}) } : undefined,
+    uploadUpscale: upscale as Preferences["uploadUpscale"],
+  }, expectedRevision);
 }
 
 /** Series detection choices that apply to every chapter's Transcribe. */
@@ -1050,7 +1080,7 @@ export function acceptSuggestion(
     const suggestion = sqlite
       .prepare("SELECT * FROM suggestions WHERE id=? AND episode_id=?")
       .get(id, episodeId) as
-      | { line_id: string; state: string; base_revision: number; body: string; kind: string; translation: string }
+      | { line_id: string; state: string; base_revision: number; body: string; kind: string; translation: string; reason: string | null }
       | undefined;
     if (!suggestion) throw new WorkflowError("Suggestion not found", 404);
     if (suggestion.state !== "pending") return;
@@ -1060,10 +1090,14 @@ export function acceptSuggestion(
     if (!previous) throw new WorkflowError("Region not found", 404);
     const sourceChanged = source && previous.source !== suggestion.body;
     const applyPairedEnglish = paired;
+    const origin = suggestionOrigin(suggestion.kind, suggestion.reason, applyPairedEnglish);
     const assignment = source
       ? `source=?,source_state='read',ocr_confidence=NULL${applyPairedEnglish ? ",body=?" : ""}`
       : "body=?";
     let textValues = applyPairedEnglish ? [suggestion.body, suggestion.translation] : [suggestion.body];
+    // The text keeps the name of the model the suggestion came from; '' when its reason names none.
+    const origins = source ? `,source_by=?${applyPairedEnglish ? ",body_by=?" : ""}` : ",body_by=?";
+    const originValues = source ? [origin.source ?? "", ...(applyPairedEnglish ? [origin.body ?? ""] : [])] : [origin.body ?? ""];
     if (english !== undefined && decision === "accept") {
       const choices = source
         ? sfxEnglishChoices(suggestion.body, suggestion.translation, previous.lineType)
@@ -1075,10 +1109,11 @@ export function acceptSuggestion(
     if (decision === "accept") {
       sqlite
         .prepare(
-          `UPDATE lines SET ${assignment},status='needs_work',updated_by=?,updated_at=? WHERE id=? AND episode_id=?`,
+          `UPDATE lines SET ${assignment}${origins},status='needs_work',updated_by=?,updated_at=? WHERE id=? AND episode_id=?`,
         )
         .run(
           ...textValues,
+          ...originValues,
           userId,
           Date.now(),
           suggestion.line_id,

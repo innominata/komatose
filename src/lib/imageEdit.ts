@@ -4,7 +4,12 @@ export type ImageEditModelId =
   | 'qwen-image-edit-2511-lightning'
   | 'qwen-image-edit-2511-q3'
   | 'qwen-image-edit-2511-q2'
-  | 'flux-3-image-klein';
+  | 'flux-3-image-klein'
+  | 'qwen-image-2.1-turbo'
+  | 'fibo-2.0-edit-turbo';
+
+/** Fixed 8-step sigma schedule documented by stable-diffusion.cpp for Qwen-Image-2.1-Turbo. */
+export const QWEN_IMAGE_21_TURBO_SIGMAS = [1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0.0];
 
 /** 8-step distillation of Qwen-Image-Edit-2511. It is applied on top of the base weights. */
 export const IMAGE_EDIT_LIGHTNING_LORA = 'Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors';
@@ -19,6 +24,8 @@ export type ImageEditSampling = {
   denoise: number;
   /** Fixed flow schedule; leave unset to let the server pick one for the crop size. */
   flowShift?: number;
+  /** Explicit sigma schedule passed as `sample_params.custom_sigmas` when set. */
+  customSigmas?: number[];
 };
 
 export type ImageEditModel = {
@@ -97,6 +104,26 @@ export const IMAGE_EDIT_MODELS: ImageEditModel[] = [
     // stable-diffusion.cpp's FLUX.3 docs: the distilled model runs 16 euler steps at CFG 1.0,
     // with the server's own time shift (6.93).
     sampling: { steps: 16, cfg: 1, denoise: 1 },
+  },
+  {
+    id: 'qwen-image-2.1-turbo',
+    label: 'Qwen Image 2.1 Turbo',
+    method: 'qwen-image-2.1-turbo',
+    methodLabel: 'Qwen Image 2.1 Turbo · edit artwork',
+    summary: 'Qwen 7B distilled editor (Q8_0, Qwen3-VL 8B encoder). Fast 8-step turbo schedule.',
+    envPrefix: 'SCAN_IMAGE_EDIT_QWEN21_TURBO',
+    // stable-diffusion.cpp docs/qwen_image_2.1.md: 8 euler steps at CFG 1.0 with its fixed turbo sigmas.
+    sampling: { steps: 8, cfg: 1, denoise: 1, customSigmas: QWEN_IMAGE_21_TURBO_SIGMAS },
+  },
+  {
+    id: 'fibo-2.0-edit-turbo',
+    label: 'Fibo 2.0 Edit Turbo',
+    method: 'fibo2-edit-turbo',
+    methodLabel: 'Fibo 2.0 Edit Turbo · edit artwork',
+    summary: 'Bria AI 8B distilled editor (Q8_0, FLUX.2 VAE, Qwen3-VL 4B encoder). 4-step CFG-free edits.',
+    envPrefix: 'SCAN_IMAGE_EDIT_FIBO2_TURBO',
+    // stable-diffusion.cpp docs/fibo2.md: 4 euler steps at CFG 1.0.
+    sampling: { steps: 4, cfg: 1, denoise: 1 },
   },
 ];
 

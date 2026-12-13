@@ -1,4 +1,5 @@
 import { decideTranscription, acceptedDecisionSource, type DeciderOptions } from './transcriptionDecider';
+import { suggestionOrigin } from '../textOrigin';
 import { deciderPageStamp } from '../decider';
 import type { PageData, RegionData } from '../workflow';
 import { putDoc } from './workflowStore';
@@ -15,7 +16,8 @@ import { toLine } from './queries';
 import { db } from './db';
 import { lines } from './db/schema';
 import { eq } from 'drizzle-orm';
-import { installedLocalReviewModels, imageMessage, localChat, localTranscription, withLocalReview } from './localReview';
+import { installedLocalReviewModels, imageMessage, localChat, localTranscription, localTranscriptionReading, withLocalReview } from './localReview';
+import { isFontReaderId } from '../localReviewModels';
 import { qwen3VlReviewId } from '../qwenModels';
 import { ocrSourceAttribution, ocrTranslatorLabel, translateOcrSource } from './ocrReview';
 import { getDoc, suggest, WorkflowError } from './workflowStore';
@@ -63,7 +65,7 @@ export type TranscriptionReader = (
   crop: Buffer,
   abort: AbortSignal,
   lang?: OcrLang,
-) => Promise<string>;
+) => Promise<string | { source: string; sure?: boolean }>;
 
 function selectableTranscriptionId(id: string, rows = listRegistryRows()) {
   try {
@@ -107,11 +109,36 @@ function labelFor(id: string) {
   }
 }
 
+/**
+ * The readers a consensus source came from: every reader whose reading matches it,
+ * or the decider when none does. '' when the readers left the source empty.
+ */
+export function consensusSourceBy(result: OcrConsensus): string {
+  if (!result.source.trim()) return '';
+  const key = ocrComparableKey(result.source);
+  const readers = [...new Set(result.readings
+    .filter((reading) => !reading.error && reading.source.trim() && ocrComparableKey(reading.source) === key)
+    .map((reading) => labelFor(reading.model)))];
+  if (readers.length) return readers.join(' + ');
+  return result.decision?.modelName ?? '';
+}
+
 export function ocrSuggestionReason(reading: OcrReading, translatorLabel: string) {
   const label = `${labelFor(reading.model)}${reading.view === 'silhouette' ? ' · silhouette' : ''}`;
   if (reading.error) return `${label}: ${reading.error}`;
   if (!reading.source) return label;
   return ocrSourceAttribution(label, reading.translation ? translatorLabel : '');
+}
+
+/** Like defaultTranscriptionRead, but a font reader also says whether it is sure of its reading. */
+export async function defaultTranscriptionReading(
+  id: string,
+  crop: Buffer,
+  abort: AbortSignal,
+  lang?: OcrLang,
+): Promise<string | { source: string; sure?: boolean }> {
+  if (isFontReaderId(id)) return withLocalReview((signal) => localTranscriptionReading(id, crop, signal, lang), abort);
+  return defaultTranscriptionRead(id, crop, abort, lang);
 }
 
 export async function defaultTranscriptionRead(
@@ -139,12 +166,14 @@ async function mapPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise
 }
 
 export async function readOcrConsensus(crop: Buffer, abort: AbortSignal,
-  read: TranscriptionReader = defaultTranscriptionRead,
+  read: TranscriptionReader = defaultTranscriptionReading,
   translate: (source: string, abort: AbortSignal, lang?: OcrLang) => Promise<string>
     = (source, signal, lang) => translateOcrSource(source, signal, { lang }),
   lang?: OcrLang,
   modelIds?: string[],
   hooks?: { onTranslate?: () => void; onDecide?: (modelId: string) => void; decider?: DeciderOptions;
+    /** A reader whose spelling wins among agreeing readings, ahead of the Transcribe default. */
+    prefer?: string;
     /** Lettering-mask silhouette, read as a second opinion for sound effects and disagreements. */
     silhouette?: () => Promise<Buffer | undefined>; sfx?: boolean }): Promise<OcrConsensus> {
   const ids = transcriptionModelIds(modelIds);
@@ -160,10 +189,12 @@ export async function readOcrConsensus(crop: Buffer, abort: AbortSignal,
       if (director) directorEvent(director.runId,director.episodeId,director.imageId||null,'ocr:request',
         {model:id,lang,crop:cropHash});
       try {
-        const source=(await read(id, image, readSignal, lang)).trim();
+        const got=await read(id, image, readSignal, lang);
+        const source=(typeof got === 'string' ? got : got.source).trim();
+        const sure=typeof got === 'string' || got.sure === undefined ? {} : {sure:got.sure};
         if (director) directorEvent(director.runId,director.episodeId,director.imageId||null,'ocr:response',
-          {model:id,source,...(view ? {view} : {})});
-        return {model:id,source,...(view ? {view} : {})};
+          {model:id,source,...sure,...(view ? {view} : {})});
+        return {model:id,source,...sure,...(view ? {view} : {})};
       }
       catch (error) {
         signal.throwIfAborted();
@@ -182,8 +213,9 @@ export async function readOcrConsensus(crop: Buffer, abort: AbortSignal,
       signal.throwIfAborted();
       if (silhouette) readings.push(...(await readAll(silhouette, 'silhouette')).filter((reading) => reading.source && !reading.error));
     }
-    // Agreeing readers differ only in spacing or punctuation; the Transcribe default's spelling wins.
-    const result = compareOcrReadings(readings, [effectiveDefault('transcribe')]);
+    // Agreeing readers differ only in spacing or punctuation; the series' preferred reader's
+    // spelling wins, then the Transcribe default's.
+    const result = compareOcrReadings(readings, [...(hooks?.prefer ? [hooks.prefer] : []), effectiveDefault('transcribe')]);
     result.decision = await decideTranscription(crop, result.readings, signal, lang, hooks?.decider, hooks?.onDecide);
     if (result.decision) result.source = acceptedDecisionSource(result.decision);
     const translations = new Map<string, string>();
@@ -291,10 +323,12 @@ export function applyLonePendingSource(episodeId: string, lineId: string): boole
   const english = !(row.body || '').trim() && card.translation?.trim() ? normalizeTranslation(card.translation.trim()) : (row.body || '');
   const status = english.trim() ? ((row.body || '').trim() ? row.status : 'needs_work') : 'none';
   const lineType = correctedRegionLineType(row.lineType, row.updatedBy, card.body.trim(), sfxHints(lineId));
+  const origin = suggestionOrigin(card.kind, card.reason, !!card.translation?.trim());
+  const bodyBy = english === (row.body || '') ? row.bodyBy : (origin.body ?? '');
   const written = sqlite.prepare(
-    `UPDATE lines SET source=?,source_state='read',body=?,status=?,ocr_confidence=NULL,line_type=COALESCE(?, line_type),updated_at=?
+    `UPDATE lines SET source=?,source_by=?,source_state='read',body=?,body_by=?,status=?,ocr_confidence=NULL,line_type=COALESCE(?, line_type),updated_at=?
      WHERE id=? AND episode_id=? AND source_state!='ignored' AND (source IS NULL OR TRIM(source)='')`,
-  ).run(card.body.trim(), english, status, lineType, Date.now(), lineId, episodeId);
+  ).run(card.body.trim(), origin.source ?? '', english, bodyBy, status, lineType, Date.now(), lineId, episodeId);
   if (!written.changes) return false;
   sqlite.prepare(`UPDATE suggestions SET state='rejected' WHERE id IN (${card.mergedIds.map(() => '?').join(',')}) AND state='pending'`)
     .run(...card.mergedIds);
@@ -338,9 +372,11 @@ export function saveOcrConsensus(
         sfxClassificationSource(result.source, result.readings),
         sfxHints(row.id),
       );
-      sqlite.prepare(`UPDATE lines SET source=?,source_state=?,body=?,ocr_confidence=NULL,status=?,line_type=COALESCE(?, line_type),updated_at=?
-        WHERE id=? AND episode_id=? AND revision=?`).run(result.source, ocrResolutionAccepted(result) ? 'read' : 'unreadable',
-        body, status, lineType, Date.now(), row.id, episodeId, row.revision);
+      const sourceBy = result.source === (row.source || '') ? row.sourceBy : consensusSourceBy(result);
+      const bodyBy = body === (row.body || '') ? row.bodyBy : (english && body === english ? translatorLabel : '');
+      sqlite.prepare(`UPDATE lines SET source=?,source_by=?,source_state=?,body=?,body_by=?,ocr_confidence=NULL,status=?,line_type=COALESCE(?, line_type),updated_at=?
+        WHERE id=? AND episode_id=? AND revision=?`).run(result.source, sourceBy, ocrResolutionAccepted(result) ? 'read' : 'unreadable',
+        body, bodyBy, status, lineType, Date.now(), row.id, episodeId, row.revision);
     }
     let saved = toLine(db.select().from(lines).where(eq(lines.id, line.id)).get()!);
     const winnerSaved = ocrResolutionAccepted(result) && !!result.source.trim() && (saved.source || '') === result.source;

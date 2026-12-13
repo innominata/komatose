@@ -36,8 +36,20 @@ export function specialistRequest(model: TranslationModel, source: string, opts:
       messages: [{ role: 'user', content:
         contextPrefix + (glossary ? `Reference the following translations:\n${glossary}\n` : '') + instruction + source.trim(),
       }],
-      temperature: 0.7, top_k: 20, top_p: 0.8, repeat_penalty: 1.05,
+      temperature: 0.7, top_k: 20, top_p: 0.8, repeat_penalty: 1.05, ...model.sampling,
       samplers: ['penalties', 'top_k', 'top_p', 'temperature'], max_tokens: 512,
+    };
+  }
+  if (model.profile === 'kanana') {
+    // A general Korean/English chat model: told the job, like Shisa for Japanese.
+    const glossary = (opts.seriesGlossary || '').replace(/ → /g, ' translates to ').trim();
+    return {
+      messages: [
+        { role: 'system', content: 'You are a Korean-to-English manhwa translator. Reply with only natural English for the given lettering, keeping its meaning, tone and punctuation. No speaker names, notes, romanization, quotes around the line, or extra sentences.' },
+        { role: 'user', content: contextPrefix + (glossary ? `Glossary:\n${glossary}\n\n` : '') + source.trim() },
+      ],
+      temperature: opts.temperature ?? 0.2, top_k: 20, top_p: 0.8, min_p: 0, repeat_penalty: 1.05, ...model.sampling,
+      samplers: ['penalties', 'top_k', 'top_p', 'temperature'], max_tokens: 256,
     };
   }
   if (model.profile === 'cat-translate') {

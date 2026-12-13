@@ -436,7 +436,7 @@ export async function applyPsdImport(series: Series, episode: Episode, userId: s
     for (const change of plan.regions) {
       const line = lines.get(change.lineId)!;
       if (change.body !== undefined)
-        sqlite.prepare("UPDATE lines SET body=?,revision=revision+1,updated_by=?,updated_at=? WHERE id=? AND episode_id=?")
+        sqlite.prepare("UPDATE lines SET body=?,body_by='PSD import',revision=revision+1,updated_by=?,updated_at=? WHERE id=? AND episode_id=?")
           .run(change.body, userId, Date.now(), line.id, episode.id);
       const doc = getDoc<RegionData>(`region:${line.id}`, {});
       let data: RegionData = doc.data;

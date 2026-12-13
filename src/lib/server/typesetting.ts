@@ -22,7 +22,7 @@ import { pathFrame, regionTextPaths } from "../textPath";
 import { effectiveTextRotation } from "../textRotation";
 import { sqlite } from "./db";
 import { readAsset, storeAsset, hash, WorkflowError } from "./workflowStore";
-import { unlinkAssetFiles, unreferencedAssets } from "./exportRetention";
+import { scheduleAssetCollection } from './assetGc';
 import { isFontCategory, normalizeFontCategory } from "../fontCategories";
 import { patternTile } from "./patterns";
 export {
@@ -209,7 +209,7 @@ export function deleteFont(seriesId: string | null, id: string, force = false) {
     sqlite.prepare(`DELETE FROM ${fontTable(seriesId)} WHERE id=?`).run(id);
   })();
   fontCache.delete(row.hash);
-  unlinkAssetFiles(unreferencedAssets(sqlite, [row.hash]));
+  scheduleAssetCollection();
   return { removed: id, cleared: usage.total };
 }
 

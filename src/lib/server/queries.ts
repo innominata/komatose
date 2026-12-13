@@ -45,7 +45,7 @@ export function toImage(row: Omit<typeof images.$inferSelect, 'dpi' | 'pageNumbe
 	};
 }
 
-export function toLine(row: Omit<typeof lines.$inferSelect, 'source' | 'ocrConfidence' | 'sourceState' | 'ignoreReason' | 'revision' | 'invert'> & Partial<typeof lines.$inferSelect>): LineRow {
+export function toLine(row: Omit<typeof lines.$inferSelect, 'source' | 'ocrConfidence' | 'sourceState' | 'ignoreReason' | 'revision' | 'invert' | 'sourceBy' | 'bodyBy'> & Partial<typeof lines.$inferSelect>): LineRow {
 	return {
 		id: row.id,
 		episodeId: row.episodeId,
@@ -54,6 +54,8 @@ export function toLine(row: Omit<typeof lines.$inferSelect, 'source' | 'ocrConfi
 		ocrConfidence: row.ocrConfidence ?? null,
 		sourceState: row.sourceState ?? 'unreadable',
 		ignoreReason: row.ignoreReason ?? '',
+		sourceBy: row.sourceBy ?? '',
+		bodyBy: row.bodyBy ?? '',
 		revision: row.revision ?? 0,
 		body: row.body,
 		lineType: row.lineType as LineType,

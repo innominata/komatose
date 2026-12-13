@@ -5,7 +5,7 @@
 
 	let { data, form } = $props();
 	let newTitle = $state('');
-	let newSeriesDialog: HTMLDialogElement;
+	let newSeriesDialog = $state<HTMLDialogElement>();
 	let newLang = $state('japanese');
 	let newDirection = $state('rtl');
 	let addingTestPages = $state(false);
@@ -32,7 +32,7 @@
 	</div>
 	{#if data.canCreate}
 		<div class="d-flex flex-column align-items-end gap-2">
-			<button class="btn-hud-primary" type="button" onclick={() => newSeriesDialog.showModal()}>New series</button>
+			<button class="btn-hud-primary" type="button" onclick={() => newSeriesDialog?.showModal()}>New series</button>
 			<form method="POST" action="?/addTestPages" use:enhance={addTestPagesEnhance}>
 				<button class="btn-hud" type="submit" disabled={addingTestPages}>
 					{addingTestPages ? 'Adding test pages…' : 'Add Test Pages'}
@@ -46,7 +46,7 @@
 	<dialog bind:this={newSeriesDialog} class="hud-card new-series-dialog">
 		<form method="POST" action="?/create" enctype="multipart/form-data" use:enhance={() => async ({ result, update }) => {
 			await update({ reset: false });
-			if (result.type === 'success') newSeriesDialog.close();
+			if (result.type === 'success') newSeriesDialog?.close();
 		}}>
 			<h2 class="h4">New series</h2>
 			{#if form?.error}<div class="alert-hud" role="alert">{form.error}</div>{/if}
@@ -62,7 +62,7 @@
 			</div>
 			<p class="small mb-0">Series credits appear in every chapter export. A chapter can use its own credits image.</p>
 			<WorkCredit title={newTitle} />
-			<div class="d-flex justify-content-end gap-2"><button class="btn-hud" type="button" onclick={() => newSeriesDialog.close()}>Cancel</button><button class="btn-hud-primary" type="submit">Create series</button></div>
+			<div class="d-flex justify-content-end gap-2"><button class="btn-hud" type="button" onclick={() => newSeriesDialog?.close()}>Cancel</button><button class="btn-hud-primary" type="submit">Create series</button></div>
 		</form>
 	</dialog>
 {/if}

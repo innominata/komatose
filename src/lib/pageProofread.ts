@@ -61,7 +61,10 @@ export type PageProofreadSnapshot = {
   imageId: string;
   pageLabel: string;
   followUpImages?: string[];
+  regionCrops?: { lineId: string; hash: string; key?: string }[];
   script?: {id:string;source:string;english:string}[];
+  /** The series font reader's readings of the region close-ups, sent with them to Localize Raw. */
+  fontReader?: { model: string; readings: { lineId: string; source: string; confidence?: number; sure?: boolean }[] };
 };
 export type PageProofreadJob = {
   id: string;
@@ -80,10 +83,11 @@ export type PageProofreadJob = {
   };
 };
 
-export type PageProofreadCall = 'Raw' | 'English' | 'Followup';
+export type PageProofreadCall = 'Raw' | 'Localize Raw' | 'English' | 'Followup';
 
 export function pageProofreadCall(job: PageProofreadJob): PageProofreadCall {
   if (job.payload?.followUpOf || job.progress?.followUp) return 'Followup';
+  if (job.payload?.method === 'localize') return 'Localize Raw';
   return job.payload?.mode === 'raw' ? 'Raw' : 'English';
 }
 

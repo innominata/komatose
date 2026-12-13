@@ -1,9 +1,11 @@
+import { requireChatUser } from './chatHttp';
+import { localizeConversation } from './localizeRaw';
 import { forgetDirectorModelState } from './directorModel';
-import { DIRECTOR_VERSION, directorFindingKey, directorPageOutcome, directorPolicy, fullDirectorTasks, type DirectorFinding, type DirectorPolicy, type DirectorTask } from '../director';
-import { runAutomationPage, stageFingerprint, UnresolvedRegionError, type AutomationContext } from './directorAutomation';
-import { broadcast } from './realtime';
+import { DIRECTOR_VERSION, directorFindingKey, directorPageOutcome, directorPolicy, directorTaskStages, fullDirectorTasks, type DirectorFinding, type DirectorPolicy, type DirectorStage, type DirectorTask } from '../director';
+import { directorRunLabel, mapRegionsAddedByCleaning, runAutomationPage, stageFingerprint, UnresolvedRegionError, type AutomationContext } from './directorAutomation';
+import { broadcast, withDeferredBroadcasts } from './realtime';
 import { memorySettings, memoryOverview, memoryFingerprint, proofreaderRegionCrop } from './directorMemory';
-import { recoverDirectorOperations, auditedDirectorOperation } from './directorState';
+import { recoverDirectorOperations, auditedDirectorOperation, inDirectorLane } from './directorState';
 import { getEpisode, getSeries } from './queries';
 import { hasSeriesAccess, canFullAi, canClean } from './access';
 import { listFonts } from './typesetting';
@@ -28,12 +30,16 @@ import { runPageProofread, startPageProofreadFollowUp, cancelPageProofread } fro
 import { capturePageImages } from './pageImages';
 import { assertProofreaderGrant, isKnownProofreaderEngine } from './proofreadService';
 import { type RegionData } from '../workflow';
+import { pruneDirectorRuns } from './workflowRetention';
+import { scheduleAssetCollection } from './assetGc';
 
 type Scope = 'page' | 'chapter';
 type Run = { id: string; episode_id: string; user_id: string | null; scope: Scope; image_id: string | null;
   model: string; proofreader: string; state: string; page_ids: string; current_index: number;
   version: number; policy: string; recheck_all: number; message: string; created_at: number; updated_at: number };
-const active = new Map<string, { abort: AbortController; child?: { kind: string; id?: string } }>();
+type ChildHandle = { kind: string; id?: string };
+type RunControl = { abort: AbortController; children: Set<ChildHandle> };
+const active = new Map<string, RunControl>();
 
 function runRow(id: string, episodeId: string): Run {
   const row = sqlite.prepare('SELECT * FROM director_runs WHERE id=? AND episode_id=?').get(id, episodeId) as Run | undefined;
@@ -59,26 +65,31 @@ function setPage(run: Run, imageId: string, state: string, detail: string, finge
 function childJob(episodeId: string, id: string) {
   return listJobs(episodeId).find(job => job.id === id);
 }
-async function waitChild(run: Run, control: { abort: AbortController; child?: { kind: string; id?: string } }, kind: string, id?: string) {
-  control.child = { kind, id };
-  sqlite.prepare("UPDATE director_stages SET child_id=? WHERE run_id=? AND state='working'").run(id||null,run.id);
+async function waitChild(run: Run, control: RunControl, kind: string, id?: string, imageId?: string) {
+  const handle: ChildHandle = { kind, id };
+  control.children.add(handle);
+  if (imageId) {
+    sqlite.prepare("UPDATE director_stages SET child_id=? WHERE run_id=? AND image_id=? AND state='working'").run(id || null, run.id, imageId);
+  } else {
+    sqlite.prepare("UPDATE director_stages SET child_id=? WHERE run_id=? AND state='working'").run(id || null, run.id);
+  }
   // A child job may make several model requests. Time out only when it stops reporting progress.
   const idle=2*directorPolicy(JSON.parse(run.policy||'{}')).requestTimeoutMs;
   try {
     if (!id) throw new WorkflowError(`${kind} did not create a job`);
     while (true) {
       // Two pages can each wait on a child; each cancels its own when the run stops.
-      if (control.abort.signal.aborted) { cancelChild(run,{kind,id}); control.abort.signal.throwIfAborted(); }
+      if (control.abort.signal.aborted) { cancelChild(run, handle); control.abort.signal.throwIfAborted(); }
       const job = childJob(run.episode_id, id);
       if (!job) throw new WorkflowError(`${kind} job disappeared`);
-      if (Date.now()-job.updated_at>idle) { cancelChild(run,control.child); throw new WorkflowError(`${kind} stopped making progress`); }
+      if (Date.now()-job.updated_at>idle) { cancelChild(run, handle); throw new WorkflowError(`${kind} stopped making progress`); }
       if (['completed','failed','cancelled','interrupted'].includes(job.state)) {
         if (job.state !== 'completed') throw new WorkflowError(String(job.error || job.progress.message || `${kind} ${job.state}`));
         return job;
       }
       await new Promise(resolve => setTimeout(resolve, 300));
     }
-  } finally { control.child = undefined; }
+  } finally { control.children.delete(handle); }
 }
 function cancelChild(run: Run, child?: { kind: string; id?: string }) {
   if (!child) return;
@@ -88,8 +99,8 @@ function cancelChild(run: Run, child?: { kind: string; id?: string }) {
   if (child.kind === 'proofread' && child.id) cancelPageProofread(child.id);
 }
 async function proofread(run: Run, series: Series, episode: Episode, imageId: string,
-  control: { abort: AbortController; child?: { kind: string; id?: string } }, mode: 'raw'|'critique',
-  capture?: Awaited<ReturnType<typeof capturePageImages>>): Promise<string> {
+  control: RunControl, mode: 'raw'|'critique',
+  capture?: Awaited<ReturnType<typeof capturePageImages>>, localizeUser?: PublicUser): Promise<string> {
   if (mode!=='raw' && !hasProofreadableRegions(episode.id,imageId))
     throw new WorkflowError('No active regions on this page; proofreading was skipped');
   const model = JSON.parse(run.proofreader) as TaskEngine;
@@ -98,10 +109,9 @@ async function proofread(run: Run, series: Series, episode: Episode, imageId: st
     capturedAt: capture.capturedAt, imageId,
     script:capture.page.regions.filter(r=>r.line.sourceState!=='ignored'&&r.data.renderEnabled!==false).map(r=>({id:r.line.id,source:r.line.source||'',english:r.line.body})),
     pageLabel: `Page ${capture.page.image.pageNumber ?? capture.page.image.sortOrder + 1}` } : undefined;
-  const started = runPageProofread({ series, episode, imageId, model, mode, snapshot });
-  control.child = { kind: 'proofread', id: started.jobId };
+  const started = runPageProofread({ series, episode, imageId, model, mode, snapshot, localizeUser });
   void started.completion.catch(()=>{});
-  const job = await waitChild(run, control, 'proofread', started.jobId);
+  const job = await waitChild(run, control, 'proofread', started.jobId, imageId);
   const critique = String(job.progress.critique || '');
   directorEvent(run.id, run.episode_id, imageId, 'critique', { mode, critique });
   return critique;
@@ -115,7 +125,157 @@ function hasProofreadableRegions(episodeId:string,imageId:string):boolean {
   return pageLines(episodeId,imageId).some(line=>line.source_state!=='ignored');
 }
 
-async function execute(run: Run, series: Series, episode: Episode, user: PublicUser, control: { abort: AbortController; child?: {kind:string;id?:string} }) {
+type Control = RunControl;
+/** Stages before a page's lanes split: the page image and its regions. */
+const SHARED_STAGES = ['prepare','read'] as const satisfies readonly DirectorStage[];
+/** The text lane. Typesetting fits text only, so it runs beside cleaning. */
+const TEXT_STAGES = ['raw-proofread','transcribe','classify','translate','typeset'] as const satisfies readonly DirectorStage[];
+/**
+ * One cleaning lane for every Director run on this server. The image models (LaMa, the
+ * cleaning editor) clean one page at a time, region by region, in the order pages become
+ * ready, while text work on this and other pages carries on.
+ */
+let cleaningTail: Promise<unknown> = Promise.resolve();
+function inCleaningLane<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+  const turn = cleaningTail.then(() => { signal.throwIfAborted(); return fn(); });
+  cleaningTail = turn.catch(() => {});
+  return turn;
+}
+/**
+ * Director threads: pages doing text work at once. A page's final checks take a thread
+ * ahead of a page waiting to start, so pages finish rather than all piling up at the end.
+ */
+function directorThreads(count: number) {
+  let free = count;
+  const waiting: { first: boolean; go: () => void }[] = [];
+  return {
+    async acquire(signal: AbortSignal, first = false) {
+      signal.throwIfAborted();
+      if (free > 0) { free--; return; }
+      await new Promise<void>((resolve, reject) => {
+        const entry = { first, go: () => { signal.removeEventListener('abort', stop); resolve(); } };
+        const stop = () => { waiting.splice(waiting.indexOf(entry), 1); reject(signal.reason); };
+        signal.addEventListener('abort', stop, { once: true });
+        const at = first ? waiting.findIndex(item => !item.first) : -1;
+        waiting.splice(at < 0 ? waiting.length : at, 0, entry);
+      });
+    },
+    release() {
+      const next = waiting.shift();
+      if (next) next.go(); else free++;
+    },
+  };
+}
+const FINISHED_PAGE_STATES = ['passed','unresolved','partial'];
+
+/**
+ * Direct pages in parallel. Each page is prepared and read, then splits: its text lane
+ * (proofread, types, translation, fitting) runs in a Director thread while its cleaning
+ * waits its turn in the cleaning lane. Neither waits for the other. The final checks
+ * (refit, rendered-page review) run once both are done.
+ */
+async function directPages(run: Run, series: Series, episode: Episode, user: PublicUser, control: Control, ids: string[]) {
+  const policy = directorPolicy(JSON.parse(run.policy||'{}'));
+  const tasks = policy.tasks;
+  const selected = directorTaskStages(tasks);
+  const threads = directorThreads(tasks.includes('localize-raw') ? 1 : policy.threads);
+  const signal = control.abort.signal;
+  // A resumed run skips pages it already finished.
+  const finished = new Set((sqlite.prepare(`SELECT image_id FROM director_pages WHERE run_id=? AND state IN (${FINISHED_PAGE_STATES.map(()=>'?').join(',')})`)
+    .all(run.id, ...FINISHED_PAGE_STATES) as {image_id:string}[]).map(row => row.image_id));
+  const todo = ids.filter(id => !finished.has(id));
+  let done = ids.length - todo.length;
+  const working = new Set<string>();
+  const progress = () => setRun(run.id, 'running',
+    `Directing ${ids.length} page${ids.length===1?'':'s'}: ${done} done, ${working.size} in progress`, done);
+  const own = (): Control => ({ abort: control.abort, children: control.children });
+  const page = async (imageId: string) => {
+    const scope = <T>(fn: () => Promise<T>) => withDirector({runId:run.id,episodeId:episode.id,imageId}, fn);
+    const active = new Set<DirectorStage>();
+    const onStage = (stage: DirectorStage, state: 'start'|'end') => {
+      if (state === 'start') active.add(stage); else active.delete(stage);
+      if (active.size) sqlite.prepare('UPDATE director_pages SET stage=? WHERE episode_id=? AND image_id=?')
+        .run([...active].join('+'), episode.id, imageId);
+    };
+    const added: { ids: string[]; reason: string }[] = [];
+    /** Beside text work, cleaning takes only regions text work can no longer exclude. */
+    const clean = (besideText: boolean) => {
+      const context = { ...automationContext(run,series,episode,user,imageId,own()),
+        cleaningAddedRegions: (lineIds: string[], reason: string) => { added.push({ ids: lineIds, reason }); },
+        cleaningBesideText: besideText };
+      return inCleaningLane(signal, () => scope(() => inDirectorLane('clean', () =>
+        runAutomationPage(context, imageId, { stages: ['clean'], onStage }))));
+    };
+    let cleaning: Promise<Awaited<ReturnType<typeof runAutomationPage>>> | undefined;
+    await threads.acquire(signal);
+    working.add(imageId); progress();
+    setPage(run,imageId,'working','Director is working');
+    try {
+      const findings: DirectorFinding[] = [];
+      let halted = false;
+      try {
+        const shared = await scope(() => runAutomationPage(automationContext(run,series,episode,user,imageId,own()), imageId,
+          { stages: SHARED_STAGES, onStage }));
+        findings.push(...shared.findings);
+        if (!shared.halted) {
+          if (selected.has('clean')) {
+            cleaning = clean(true);
+            // Settled below; never an unhandled rejection meanwhile.
+            cleaning.catch(() => {});
+          }
+          const text = await scope(() => inDirectorLane('text', () =>
+            runAutomationPage(automationContext(run,series,episode,user,imageId,own()), imageId, { stages: TEXT_STAGES, onStage })));
+          findings.push(...text.findings);
+          halted = text.halted;
+        } else halted = true;
+      } finally { threads.release(); }
+      if (cleaning) {
+        const cleaned = await cleaning;
+        findings.push(...cleaned.findings);
+        halted ||= cleaned.halted;
+      }
+      // Clean what waited for text work, and anything text work restored, added or turned
+      // off meanwhile, then verify the whole page. Completed regions are reused.
+      if (!halted && cleaning) {
+        const again = await clean(false);
+        for (let i = findings.length - 1; i >= 0; i--) if (findings[i].stage === 'clean') findings.splice(i, 1);
+        findings.push(...again.findings);
+        halted ||= again.halted;
+      }
+      if (!halted) {
+        await threads.acquire(signal, true);
+        try {
+          for (const batch of added)
+            await scope(() => mapRegionsAddedByCleaning(automationContext(run,series,episode,user,imageId,own()), imageId, batch.ids, batch.reason));
+          // Refit when cleaning moved or added regions (reused when nothing changed), then check.
+          const final = await scope(() => runAutomationPage(automationContext(run,series,episode,user,imageId,own()), imageId, {
+            stages: (['typeset','check'] as const).filter(stage => selected.has(stage)), priorFindings: findings, onStage }));
+          findings.push(...final.findings);
+        } finally { threads.release(); }
+      }
+      sqlite.prepare('UPDATE director_pages SET findings=?,version=? WHERE episode_id=? AND image_id=?')
+        .run(JSON.stringify(findings), DIRECTOR_VERSION, episode.id, imageId);
+      const outcome = directorPageOutcome(findings, fullDirectorTasks(tasks));
+      setPage(run,imageId,outcome.state,outcome.detail,pageFingerprint(episode.id,imageId));
+    } catch (error) {
+      // Let queued cleaning settle before the page is recorded, so nothing edits it afterwards.
+      await cleaning?.catch(() => {});
+      if (signal.aborted) { setPage(run,imageId,'pending','Director was paused before this page finished'); throw error; }
+      setPage(run,imageId,'unresolved',error instanceof Error ? error.message : String(error));
+    } finally {
+      working.delete(imageId);
+      if (!signal.aborted) done++;
+      sqlite.prepare('UPDATE director_runs SET current_index=?,updated_at=? WHERE id=?').run(done,Date.now(),run.id);
+      progress();
+    }
+  };
+  const results = await Promise.allSettled(todo.map(page));
+  signal.throwIfAborted();
+  const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+  if (failure) throw failure.reason;
+}
+
+async function execute(run: Run, series: Series, episode: Episode, user: PublicUser, control: RunControl) {
   const ids = JSON.parse(run.page_ids) as string[];
   try {
     await withDirector({runId:run.id,episodeId:episode.id}, () => runWithJob({jobId:run.id,step:'director',engine:JSON.parse(run.model).engine}, async () => {
@@ -130,43 +290,7 @@ async function execute(run: Run, series: Series, episode: Episode, user: PublicU
         recordNumberingChange(run.id,episode.id,before,after,stale,0);
       }
       recoverDirectorOperations(run.id);
-      // While a page cleans (image models), the next page reads, types and translates
-      // (Strata) in the background; its own turn then reuses those stages.
-      let lookahead:{imageId:string;done:Promise<void>}|undefined;
-      const startLookahead=(imageId:string)=>{
-        const own={abort:control.abort} as {abort:AbortController;child?:{kind:string;id?:string}};
-        const context=automationContext(run,series,episode,user,imageId,own);
-        const done=withDirector({runId:run.id,episodeId:episode.id,imageId},()=>runAutomationPage(context,imageId,{stopBefore:'clean'}))
-          .then(()=>{})
-          .catch((error)=>{
-            if(control.abort.signal.aborted) return;
-            // Its turn redoes what did not pass, with full retries.
-            sqlite.prepare("DELETE FROM director_stages WHERE run_id=? AND image_id=? AND state<>'passed'").run(run.id,imageId);
-            directorEvent(run.id,episode.id,imageId,'stage:error',{stage:'lookahead',error:error instanceof Error?error.message:String(error)});
-          });
-        lookahead={imageId,done};
-      };
-      for (let index=run.current_index; index<ids.length; index++) {
-        control.abort.signal.throwIfAborted();
-        const imageId = ids[index];
-        if (lookahead?.imageId===imageId) await lookahead.done;
-        lookahead=undefined;
-        setRun(run.id,'running',`Directing page ${index+1} of ${ids.length}`,index);
-        setPage(run,imageId,'working','Director is working');
-        const next=ids[index+1];
-        try {
-          const context=automationContext(run,series,episode,user,imageId,control);
-          const result=await withDirector({runId:run.id,episodeId:episode.id,imageId},()=>runAutomationPage(context,imageId,{
-            onStage:(stage)=>{ if(stage==='clean' && next && !lookahead && run.scope==='chapter') startLookahead(next); },
-          }));
-          const outcome=directorPageOutcome(result.findings,fullDirectorTasks(tasks));
-          setPage(run,imageId,outcome.state,outcome.detail,pageFingerprint(episode.id,imageId));
-        } catch (error) {
-          if (control.abort.signal.aborted) { setPage(run,imageId,'pending','Director was paused before this page finished'); throw error; }
-          setPage(run,imageId,'unresolved',error instanceof Error ? error.message : String(error));
-        }
-        sqlite.prepare('UPDATE director_runs SET current_index=?,updated_at=? WHERE id=?').run(index+1,Date.now(),run.id);
-      }
+      await directPages(run,series,episode,user,control,ids);
     }));
     if(directorPolicy(JSON.parse(run.policy||'{}')).tasks.includes('proof')) await checkChapterConsistency(run,series,episode,user,control);
     const count=(sqlite.prepare("SELECT count(*) n FROM director_pages WHERE run_id=? AND state='unresolved'").get(run.id) as {n:number}).n;
@@ -244,6 +368,7 @@ export async function startDirector(opts: {series:Series;episode:Episode;user:Pu
   if(opts.scope==='page' && (!opts.imageId || !story.some(image=>image.id===opts.imageId))) throw new WorkflowError('Choose a story page',400);
   const row = resolveLiveAssistant(opts.model.engine,opts.model.model).row;
   if (row.disabled || !rowHasOperation(row,'director')) throw new WorkflowError('Choose a tested chat and vision model for Director',400);
+  if (policy.tasks.includes('localize-raw')) localizeConversation(requireChatUser(opts.user), opts.series);
   const proofreader = regionAiSettings(preferences(opts.episode.id,opts.series.id).regionAi).proofread;
   // Missing proofreader setup is reported in preflight and blocks final checking only.
   const status = new Map((await directorOverviewAsync(opts.episode.id)).pages.map(page => [page.id,page.state]));
@@ -259,15 +384,22 @@ export async function startDirector(opts: {series:Series;episode:Episode;user:Pu
   if (!ids.length) throw new WorkflowError(opts.retryBlocked ? 'No ticked page is blocked.' :
     `All ${chosen?'ticked':'chapter'} pages already passed Director. Use Recheck all to rerun them.`,400);
   if(directorLocked(opts.episode.id)) throw new WorkflowError('Director is already running on this chapter',409);
-  const id = createJob(opts.episode.id,'director',{scope:opts.scope,imageIds:ids,engine:opts.model.engine,model:opts.model.model});
   const now = Date.now();
-  sqlite.prepare(`INSERT INTO director_runs(id,episode_id,user_id,scope,image_id,model,proofreader,state,page_ids,recheck_all,message,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id,opts.episode.id,opts.user.id,opts.scope,opts.imageId||null,JSON.stringify(opts.model),
-      JSON.stringify(proofreader),'running',JSON.stringify(ids),opts.recheckAll?1:0,'Starting Director',now,now);
-  sqlite.prepare('UPDATE director_runs SET version=?,policy=? WHERE id=?').run(DIRECTOR_VERSION,JSON.stringify(policy),id);
+  const id = withDeferredBroadcasts(() =>
+    sqlite.transaction(() => {
+      const jobId = createJob(opts.episode.id,'director',{scope:opts.scope,imageIds:ids,engine:opts.model.engine,model:opts.model.model});
+      sqlite.prepare(`INSERT INTO director_runs(id,episode_id,user_id,scope,image_id,model,proofreader,state,page_ids,recheck_all,message,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(jobId,opts.episode.id,opts.user.id,opts.scope,opts.imageId||null,JSON.stringify(opts.model),
+          JSON.stringify(proofreader),'running',JSON.stringify(ids),opts.recheckAll?1:0,'Starting Director',now,now);
+      sqlite.prepare('UPDATE director_runs SET version=?,policy=? WHERE id=?').run(DIRECTOR_VERSION,JSON.stringify(policy),jobId);
+      return jobId;
+    })(),
+  );
+  pruneDirectorRuns(sqlite, opts.episode.id);
+  scheduleAssetCollection();
   const run = runRow(id,opts.episode.id);
   directorEvent(id,opts.episode.id,null,'run',{state:'running',scope:opts.scope,pageIds:ids,model:opts.model,proofreader});
-  const control = {abort:new AbortController(),child:undefined as {kind:string;id?:string}|undefined};
+  const control: RunControl = { abort: new AbortController(), children: new Set() };
   active.set(id,control);
   void execute(run,opts.series,opts.episode,opts.user,control);
   return {runId:id,pageIds:ids};
@@ -287,7 +419,7 @@ export function stopDirector(episodeId:string,runId:string,stop=false) {
   if (run.state !== 'running') throw new WorkflowError('Director is not running',409);
   setRun(runId,stop?'stopping':'pausing',stop?'Stopping Director…':'Pausing Director…');
   const control = active.get(runId);
-  if (control) { control.abort.abort(); cancelChild(run,control.child); }
+  if (control) { control.abort.abort(); for (const child of control.children) cancelChild(run, child); }
   return {runId,state:stop?'stopping':'pausing'};
 }
 export async function resumeDirector(opts:{series:Series;episode:Episode;user:PublicUser;runId:string}) {
@@ -302,7 +434,7 @@ export async function resumeDirector(opts:{series:Series;episode:Episode;user:Pu
   if (row.disabled || !rowHasOperation(row,'director')) throw new WorkflowError('Director model is no longer available',409);
   await authorizeDirector(opts.user,opts.series.id);
   if(directorLocked(opts.episode.id)) throw new WorkflowError('Director is already running',409);
-  const control={abort:new AbortController(),child:undefined as {kind:string;id?:string}|undefined};
+  const control: RunControl = { abort: new AbortController(), children: new Set() };
   active.set(run.id,control); setRun(run.id,'running','Resuming Director',run.current_index);
   void execute(run,opts.series,opts.episode,opts.user,control);
   return {runId:run.id};
@@ -328,12 +460,14 @@ async function authorizeDirector(user:PublicUser,seriesId:string) {
     throw new WorkflowError('Director access changed; an authorized user must resume this run',403);
 }
 function automationContext(run:Run,series:Series,episode:Episode,user:PublicUser,imageId:string,
-  control:{abort:AbortController;child?:{kind:string;id?:string}}):AutomationContext {
+  control: RunControl):AutomationContext {
   const transcriptionAttempts = new Set<string>();
   const policy = directorPolicy(JSON.parse(run.policy));
   const savedOnly = policy.savedProofreadsOnly;
   async function requestProofread(mode:'raw'|'critique',capture?:Awaited<ReturnType<typeof capturePageImages>>) {
       if(savedOnly) throw new WorkflowError('This run uses saved proofreads only; no proofreader requests are allowed');
+      if(mode === 'raw' && policy.tasks.includes('localize-raw'))
+        return proofread(run,series,episode,imageId,control,mode,capture,requireChatUser(user));
       if(!policy.tasks.includes(mode==='raw'?'request-raw':'proof'))
         throw new WorkflowError('This proofreader task was not selected; no request was made');
       const primary=JSON.parse(run.proofreader) as TaskEngine;
@@ -386,8 +520,8 @@ function automationContext(run:Run,series:Series,episode:Episode,user:PublicUser
     if(!saved) {
       const pageLabel=`Page ${capture.page.image.pageNumber ?? capture.page.image.sortOrder + 1}`;
       if(existing().length) throw new WorkflowError(`${pageLabel}: a saved raw proofread exists but its source snapshot differs or is unavailable. Review it manually; no duplicate raw proofread was requested.`);
-      if(savedOnly || !allowRequest || !policy.tasks.includes('request-raw'))
-        throw new WorkflowError(`${pageLabel}: no completed saved raw proofread matches this source image. Select Request missing raw proofreads to obtain one; no new proofread was requested.`);
+      if(savedOnly || !allowRequest || (!policy.tasks.includes('request-raw') && !policy.tasks.includes('localize-raw')))
+        throw new WorkflowError(`${pageLabel}: no completed saved raw proofread matches this source image. Select Request missing raw proofreads or Localize Raw to obtain one; no new proofread was requested.`);
       await authorizeDirector(user,series.id);
       await requestProofread('raw',capture);
       requested=true;
@@ -424,8 +558,18 @@ function automationContext(run:Run,series:Series,episode:Episode,user:PublicUser
     },
     transcribe:async()=>{
       const selected=regionAiSettings(preferences(episode.id,series.id).regionAi).translate;
-      const started=startAiTranscribe({series,episode,user,imageIds:[imageId],engine:selected.engine,model:selected.model});
-      await waitChild(run,control,'transcribe',started.jobId);
+      // The chapter runs one AI job at a time and a chapter run reads pages side by side:
+      // wait for another page's transcription instead of reading this page without one.
+      let started;
+      for (;;) {
+        try { started=startAiTranscribe({series,episode,user,imageIds:[imageId],engine:selected.engine,model:selected.model}); break; }
+        catch(error) {
+          if (!(error instanceof Error && /already running on this chapter/.test(error.message))) throw error;
+          control.abort.signal.throwIfAborted();
+          await new Promise(resolve=>setTimeout(resolve,1000));
+        }
+      }
+      await waitChild(run,control,'transcribe',started.jobId,imageId);
     },
     transcribeRegion:!policy.tasks.includes('transcribe') ? undefined : async(line)=>{
       // A failed read must not restart on every mapping retry in this run.
@@ -433,11 +577,11 @@ function automationContext(run:Run,series:Series,episode:Episode,user:PublicUser
       if(transcriptionAttempts.has(key)) return;
       transcriptionAttempts.add(key);
       const started=startRegionOcr({series,episode,user,lineId:line.id,expectedRevision:line.revision});
-      await waitChild(run,control,'region-ocr',started.jobId);
+      await waitChild(run,control,'region-ocr',started.jobId,imageId);
     },
     translationBrief:async()=>{
       // Classification alone may use the saved region text without commissioning a raw reading.
-      if(!policy.tasks.includes('proofread-raw') && !policy.tasks.includes('request-raw') &&
+      if(!policy.tasks.includes('proofread-raw') && !policy.tasks.includes('request-raw') && !policy.tasks.includes('localize-raw') &&
         !listJobs(episode.id).some(job=>job.kind==='page-proofread'&&job.state==='completed'&&job.payload.imageId===imageId&&job.payload.mode==='raw'&&!(job.progress.pageGeometry as any)?.stale)) return '';
       const {saved,raw,critique}=await rawReading();
       directorAsset(run.id,raw);
@@ -482,8 +626,8 @@ function automationContext(run:Run,series:Series,episode:Episode,user:PublicUser
       if(isKnownProofreaderEngine(engine)) assertProofreaderGrant(user,engine);
       const cropHash=await storeAsset(crop);directorAsset(run.id,cropHash);
       directorEvent(run.id,episode.id,imageId,'proofreader:question',{parentJobId:saved.id,lineId:line.id,prompt,crop:cropHash});
-      const started=startPageProofreadFollowUp({series,episode,parentJobId:saved.id,prompt,images:[crop],includeParentContext:true});
-      const job=await waitChild(run,control,'proofread',started.jobId);
+      const started=startPageProofreadFollowUp({series,episode,user,parentJobId:saved.id,prompt,images:[crop],includeParentContext:true});
+      const job=await waitChild(run,control,'proofread',started.jobId,imageId);
       if(pageFingerprint(episode.id,imageId)!==before) throw new WorkflowError('Page changed during proofreader follow-up; recheck it',409);
       const answer=String(job.progress.critique||'');
       directorEvent(run.id,episode.id,imageId,'critique',{mode:'raw-follow-up',parentJobId:saved.id,jobId:started.jobId,lineId:line.id,critique:answer});
@@ -508,7 +652,7 @@ export async function directorOverviewAsync(episodeId:string,runId?:string,after
     const key=JSON.stringify([run.id,page.id,page.fingerprint,stage?.output,memoryStamp,prefs.styles,prefs.style,prefs.translationPreferences,series.glossary]);
     let stale=checkStaleCache.get(key);
     if(stale===undefined) {
-      const context=automationContext(run,series,episode,{id:'',username:'',role:'admin'},page.id,{abort:new AbortController()});
+      const context=automationContext(run,series,episode,{id:'',username:'',role:'admin'},page.id,{abort:new AbortController(),children:new Set()});
       context.memoryStamp=memoryStamp;
       stale=!stage || stage.output!==await stageFingerprint(context,page.id,'check');
       if(checkStaleCache.size>2000) checkStaleCache.clear();
@@ -524,6 +668,7 @@ export async function directorPreflight(series:Series,episode:Episode,user:Publi
   await authorizeDirector(user,series.id);
   const check=(stage:string,fn:()=>void)=>{try{fn();}catch(error){issues.push({stage,message:error instanceof Error?error.message:String(error)});}};
   if(model) check('all',()=>{const row=resolveLiveAssistant(model.engine,model.model).row;if(row.disabled||!rowHasOperation(row,'director')) throw new Error('Select a tested Director model');});
+  if(policy.tasks.includes('localize-raw')) check('raw-proofread',()=>{ localizeConversation(requireChatUser(user),series); });
   const proofreader=regionAiSettings(preferences(episode.id,series.id).regionAi).proofread;
   if(policy.tasks.some(task=>['request-raw','proofread-followups','proof'].includes(task))) check('check',()=>{
     if(isKnownProofreaderEngine(proofreader.engine)) assertProofreaderGrant(user,proofreader.engine);
@@ -573,7 +718,7 @@ function undoGeneratedTypes(runId:string,imageId?:string) {
   }
 }
 
-async function checkChapterConsistency(run:Run,series:Series,episode:Episode,user:PublicUser,control:{abort:AbortController;child?:{kind:string;id?:string}}) {
+async function checkChapterConsistency(run:Run,series:Series,episode:Episode,user:PublicUser,control:RunControl) {
   if(run.scope!=='chapter') return;
   const {directorModel,objectSchema,requiredString,stringField}=await import('./directorModel');
   const call=directorModel(JSON.parse(run.model),directorPolicy(JSON.parse(run.policy)),control.abort.signal);
@@ -616,7 +761,7 @@ async function checkChapterConsistency(run:Run,series:Series,episode:Episode,use
       if(issue.english.trim() && issue.english!==line.body && !getDoc<RegionData>(`region:${line.id}`,{}).data.locked) {
         await authorizeDirector(user,series.id);
         const changed=await auditedDirectorOperation(run.id,episode.id,line.imageId,'Chapter terminology correction',()=>
-          sqlite.prepare("UPDATE lines SET body=?,status='needs_work',revision=revision+1,updated_at=? WHERE id=? AND body=?").run(issue.english,Date.now(),line.id,line.body).changes);
+          sqlite.prepare("UPDATE lines SET body=?,body_by=?,status='needs_work',revision=revision+1,updated_at=? WHERE id=? AND body=?").run(issue.english,directorRunLabel(run.model),Date.now(),line.id,line.body).changes);
         if(changed) corrected.add(line.imageId);
       } else block(line.imageId,{code:'chapter-consistency',lineId:line.id,message:issue.reason});
     }

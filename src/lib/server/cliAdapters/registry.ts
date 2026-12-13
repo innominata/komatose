@@ -1,3 +1,4 @@
+import { fitModelImage } from '../imageLimits';
 import type { DetectedBox } from '../llm';
 import type { LineType } from '../../types';
 import type { AdvisoryRequest, ChapterReviewOptions, ChapterReviewResult, CleaningOptions, CliAdapter, PageDescribeOptions, TranslationOptions, VisionReadOptions } from './types';
@@ -110,6 +111,8 @@ export class CliAdapterRegistry {
     if (request.images.length && !adapter.supportsImages)
       throw new Error(`${adapter.label} does not support image attachments`);
     if (!adapter.executable()) throw new Error(`${adapter.label} CLI not found`);
-    return adapter.advisory({ ...request, model: request.model || adapter.defaultModel() });
+    // Tall webtoon pages exceed what the CLIs' models accept.
+    const images = await Promise.all(request.images.map(bytes => fitModelImage(bytes)));
+    return adapter.advisory({ ...request, images, model: request.model || adapter.defaultModel() });
   }
 }

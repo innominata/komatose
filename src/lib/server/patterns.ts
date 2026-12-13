@@ -4,7 +4,7 @@ import type { FxPattern } from "../textEffects";
 import { findTile } from "../patternTile";
 import { sqlite } from "./db";
 import { readAsset, storeAsset, hash, WorkflowError } from "./workflowStore";
-import { unlinkAssetFiles, unreferencedAssets } from "./exportRetention";
+import { scheduleAssetCollection } from './assetGc';
 
 /**
  * The shared pattern library: screentones and other tiles for the Pattern Overlay layer
@@ -151,7 +151,7 @@ export function deletePattern(id: string, force = false) {
     sqlite.prepare("DELETE FROM global_pattern_assets WHERE id=?").run(id);
   })();
   uriCache.delete(id);
-  unlinkAssetFiles(unreferencedAssets(sqlite, [pattern.hash]));
+  scheduleAssetCollection();
   return { removed: id, cleared: usage.total };
 }
 

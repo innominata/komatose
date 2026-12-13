@@ -1284,6 +1284,13 @@ test('model card reasoning level and output budget are saved and sent', async ()
 	assert.deepEqual(reasoningFields({ ...local, generation: { reasoning: 'medium' } }, image),
 		{ chat_template_kwargs: { enable_thinking: true, reasoning_effort: 'medium' } });
 	assert.deepEqual(reasoningFields({ baseUrl: 'https://api.openai.com/v1', model: 'gpt', profile: 'openai' }, image), {});
+	// Qwen4's template rejects none and medium (HTTP 500); only xhigh, high, low and off are valid.
+	const q4 = { ...local, model: 'qwen4-35b-a3b-q4', requestPreset: 'qwen-thinking' as const };
+	const effort = (cfg: object, thinking = true) => (reasoningFields(cfg as never, { jsonMode: false, thinking, imageRequest: false }) as any).chat_template_kwargs.reasoning_effort;
+	assert.equal(effort(q4, false), 'off');
+	assert.equal(effort(q4, true), 'high');
+	for (const [level, valid] of [['none', 'off'], ['low', 'low'], ['medium', 'high'], ['high', 'high'], ['max', 'xhigh']] as const)
+		assert.equal(effort({ ...q4, generation: { reasoning: level } }), valid, `card level ${level}`);
 
 	assert.equal(requestedMaxTokens({}, 256), 256);
 	assert.equal(requestedMaxTokens({ generation: { minOutputTokens: 16000 } }, 256), 16000);

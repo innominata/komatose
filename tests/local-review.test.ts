@@ -143,6 +143,23 @@ test('resident inference tokens are read from llama-server and Hayai argv', asyn
   assert.equal(aliasFromArgs(['/usr/bin/python', 'ocr/manga_ocr_review.py', '--token', 'x']), 'manga-ocr');
 });
 
+test('only workers started on a GPU are unloaded for an image editor', async () => {
+  const { processHoldsGpu } = await import('../src/lib/server/residentInference');
+  const holds = async (args: string[]) => {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)', '--', ...args], { stdio: 'ignore' });
+    try {
+      await new Promise((resolve) => child.once('spawn', resolve));
+      return processHoldsGpu(child.pid);
+    } finally { child.kill('SIGKILL'); }
+  };
+  assert.equal(await holds(['ocr/hayai_review.py', '--device', 'cuda', '--model-id', 'font-reader-x']), true);
+  assert.equal(await holds(['ocr/hayai_review.py', '--device', 'cpu']), false);
+  assert.equal(await holds(['-dev', 'Vulkan0', '-ngl', '999']), true);
+  assert.equal(await holds(['--device', 'none', '-ngl', '0']), false);
+  assert.equal(await holds(['-dev', 'Vulkan0', '-ngl', '0']), false);
+  assert.equal(processHoldsGpu(undefined), false);
+});
+
 async function freePort() {
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

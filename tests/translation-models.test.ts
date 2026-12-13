@@ -385,3 +385,25 @@ test('OCR English for a general translation model uses that model, not Qwen3-VL-
     globalThis.fetch = oldFetch;
   }
 });
+
+test('Hy-MT3 and Kanana translate with their own prompts and keep MoE experts in RAM', async () => {
+  const { specialistRequest } = await import('../src/lib/server/specialistTranslation');
+  const { cpuMoe } = await import('../src/lib/server/translationRuntime');
+  const hy7 = translationModel('tencent/Hy-MT3-7B')!, hy30 = translationModel('tencent/Hy-MT3-30B-A3B')!;
+  const kanana = translationModel('kakaocorp/kanana-2-30b-a3b-instruct-2601')!;
+  assert.deepEqual([hy7.id, hy30.id, kanana.id], ['hy-mt3-7b-q4', 'hy-mt3-30b-a3b-q4', 'kanana-2-30b-a3b-q4']);
+  const opts = { lang: 'korean' } as TranslateScriptOpts;
+  const small = specialistRequest(hy7, '안녕', opts), large = specialistRequest(hy30, '안녕', opts);
+  assert.match(String(small.messages[0].content), /^Translate the following text into English/);
+  assert.equal(small.top_k, 20);
+  // The 30B-A3B uses the publisher's sampling for that size.
+  assert.deepEqual([large.top_p, large.top_k, large.repeat_penalty], [1, 0, 1]);
+  const ko = specialistRequest(kanana, '안녕', opts);
+  assert.match(String(ko.messages[0].content), /Korean-to-English manhwa translator/);
+  assert.throws(() => specialistRequest(kanana, 'こんにちは', { lang: 'japanese' } as TranslateScriptOpts), /does not support japanese/);
+  assert.equal(cpuMoe(hy7), false);
+  assert.equal(cpuMoe(hy30), true);
+  process.env.SCAN_TRANSLATION_HY3_30_CPU_MOE = '0';
+  assert.equal(cpuMoe(hy30), false, 'the environment can keep it all on the GPU');
+  delete process.env.SCAN_TRANSLATION_HY3_30_CPU_MOE;
+});

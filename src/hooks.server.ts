@@ -10,10 +10,14 @@ import { directorLocked } from '$lib/server/directorAudit';
 import { requestSeriesId, seriesMaintenanceMessage, trackSeriesWrite } from '$lib/server/seriesMaintenance';
 import { recoverSeriesRestores } from '$lib/server/seriesBackups';
 import { trackRequestActivity } from '$lib/server/requestActivity';
+import { maintainChapterRetention, startWorkflowRetention } from '$lib/server/retentionMaintenance';
 
 const backupRecovery = building ? Promise.resolve() : recoverSeriesRestores();
 
-if (!building) void backupRecovery.then(() => recoverDirectorRuns()).catch(error => console.error('Director recovery:', error));
+if (!building) void backupRecovery.then(async () => {
+  await recoverDirectorRuns();
+  startWorkflowRetention();
+}).catch(error => console.error('Director recovery:', error));
 
 const PUBLIC = new Set(['/login', '/setup']);
 
@@ -68,7 +72,14 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 		const backupAction = /^\/series\/[^/]+\/?$/.test(path) && event.request.method === 'POST' && event.url.searchParams.has('/backup');
 		if (!['GET', 'HEAD', 'OPTIONS'].includes(event.request.method) && !backupAction) {
 			const finished = trackSeriesWrite(seriesId);
-			try { return await resolve(event); }
+			try {
+				const response = await resolve(event);
+				if (response.ok && episodeWrite) {
+					try { await maintainChapterRetention(decodeURIComponent(episodeWrite[1])); }
+					catch (error) { console.error('Chapter retention:', error); }
+				}
+				return response;
+			}
 			finally { finished(); }
 		}
 	}

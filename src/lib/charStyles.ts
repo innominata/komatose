@@ -97,6 +97,35 @@ export function applyCharStyle(
   return toRuns(chars);
 }
 
+/** Assign ordinary baseline shifts to selected graphemes, preserving other overrides.
+ * Strength is a percentage of the region's nominal font size. Reapplying replaces
+ * the shifts rather than accumulating them. Stored runs keep random results stable.
+ */
+export function applyBaselinePattern(
+  runs: CharRun[] | undefined,
+  body: string,
+  start: number,
+  end: number,
+  mode: "random" | "alternating",
+  strength: number,
+  fontSize: number,
+  random: () => number = Math.random,
+): CharRun[] {
+  if (!Number.isFinite(strength) || !Number.isFinite(fontSize)) return normalizeCharRuns(runs, body.length);
+  const amplitude = Math.max(0, Math.min(100, strength)) / 100 * Math.max(0, fontSize);
+  const chars = perChar(runs, body.length);
+  const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  let glyph = 0;
+  for (const { segment, index } of segmenter.segment(body)) {
+    if (index < start || index + segment.length > end || /^\s+$/u.test(segment)) continue;
+    const factor = mode === "random" ? random() * 2 - 1 : glyph % 2 === 0 ? 1 : -1;
+    const shift = Math.round(Math.max(-200, Math.min(200, factor * amplitude)) * 100) / 100;
+    for (let i = index; i < index + segment.length; i++) chars[i] = { ...chars[i], baselineShift: shift };
+    glyph++;
+  }
+  return toRuns(chars);
+}
+
 /** The overrides shared by every character of [start, end), for showing a selection's style. */
 export function commonCharStyle(runs: CharRun[] | undefined, length: number, start: number, end: number): CharStyle {
   const chars = perChar(runs, length).slice(Math.max(0, start), Math.max(start + 1, end));

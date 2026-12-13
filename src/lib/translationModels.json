@@ -87,6 +87,81 @@
     }
   },
   {
+    "id": "hy-mt3-7b-q4",
+    "label": "Hy-MT3 7B IQ4_XS · Japanese/Korean → English",
+    "repository": "mradermacher/Hy-MT3-7B-i1-GGUF",
+    "aliases": [
+      "tencent/Hy-MT3-7B",
+      "tencent/Hy-MT3-7B-GGUF",
+      "mradermacher/Hy-MT3-7B-i1-GGUF"
+    ],
+    "languages": [
+      "japanese",
+      "korean"
+    ],
+    "profile": "hy-mt",
+    "runtime": "llamacpp",
+    "envPrefix": "SCAN_TRANSLATION_HY3_7",
+    "weights": {
+      "revision": "9426810141f5ab1052a4e623bb12f4f30879c83d",
+      "filename": "Hy-MT3-7B.i1-IQ4_XS.gguf",
+      "bytes": 4167996000,
+      "sha256": "217302865cf1af3aef334c039802a1a38e6e3311fb81d12c22797d2da6485912"
+    }
+  },
+  {
+    "id": "hy-mt3-30b-a3b-q4",
+    "label": "Hy-MT3 30B-A3B IQ4_XS · Japanese/Korean → English",
+    "repository": "mradermacher/Hy-MT3-30B-A3B-i1-GGUF",
+    "aliases": [
+      "tencent/Hy-MT3-30B-A3B",
+      "tencent/Hy-MT3-30B-A3B-GGUF",
+      "mradermacher/Hy-MT3-30B-A3B-i1-GGUF"
+    ],
+    "languages": [
+      "japanese",
+      "korean"
+    ],
+    "profile": "hy-mt",
+    "runtime": "llamacpp",
+    "envPrefix": "SCAN_TRANSLATION_HY3_30",
+    "cpuMoe": true,
+    "sampling": {
+      "temperature": 0.7,
+      "top_p": 1.0,
+      "top_k": 0,
+      "repeat_penalty": 1.0
+    },
+    "weights": {
+      "revision": "5673c869ca901b0bab3c4b91765dcd9693178e2f",
+      "filename": "Hy-MT3-30B-A3B.i1-IQ4_XS.gguf",
+      "bytes": 16099902688,
+      "sha256": "a1ecd6b9923f8d3ca0386b65097886306015f1311dc9330d2da79a95ceada835"
+    }
+  },
+  {
+    "id": "kanana-2-30b-a3b-q4",
+    "label": "Kanana 2 30B-A3B Q4 · Korean → English",
+    "repository": "deul/Kanana-2-30b-a3b-instruct-2601-GGUF",
+    "aliases": [
+      "kakaocorp/kanana-2-30b-a3b-instruct-2601",
+      "deul/Kanana-2-30b-a3b-instruct-2601-GGUF"
+    ],
+    "languages": [
+      "korean"
+    ],
+    "profile": "kanana",
+    "runtime": "llamacpp",
+    "envPrefix": "SCAN_TRANSLATION_KANANA",
+    "cpuMoe": true,
+    "weights": {
+      "revision": "075f9674fcd758dd7d6e30298d2ef4d1b27b028e",
+      "filename": "kanana-2-30b-a3b-instruct-2601-Q4_K_M.gguf",
+      "bytes": 18596926752,
+      "sha256": "91ba7b44abdce9397ad63779a6b05f09ed6ccf625061ab328bf5a1d74a789444"
+    }
+  },
+  {
     "id": "imsbee-ko-en-translator",
     "label": "Imsbee Ko→En Translator · Korean → English",
     "repository": "Imsbee/ko-en-translator",

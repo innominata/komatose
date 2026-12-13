@@ -32,6 +32,7 @@
     onresetzoom,
     onshortcuts,
     ontutorial,
+    onproofreaderchat,
     children,
   }: {
     series: Series;
@@ -59,6 +60,7 @@
     onresetzoom: () => void;
     onshortcuts: () => void;
     ontutorial: () => void;
+    onproofreaderchat?: () => void;
     children?: Snippet;
   } = $props();
 
@@ -132,6 +134,10 @@ function meterWidth(count: string | undefined) {
     ><i class="bi bi-three-dots" aria-hidden="true"></i></button>
     {#if openMenu === "view"}
       <div class="ed-menu-panel" role="menu">
+        {#if onproofreaderchat}
+          <a role="menuitem" href="/chat" target="_blank" rel="noreferrer">Chat</a>
+          <button type="button" role="menuitem" data-find="proofreader-chat" onclick={() => { openMenu = null; onproofreaderchat?.(); }}>Proofreader chat</button>
+        {/if}
         <button type="button" role="menuitemcheckbox" aria-checked={pagesOpen} onclick={() => { ontogglepane("pages"); openMenu = null; }}>Pages panel</button>
         <button type="button" role="menuitemcheckbox" aria-checked={inspectorOpen} onclick={() => { ontogglepane("inspector"); openMenu = null; }}>Properties panel</button>
         <button type="button" role="menuitemcheckbox" aria-checked={jobsOpen} onclick={() => { ontogglepane("jobs"); openMenu = null; }}>Jobs panel</button>

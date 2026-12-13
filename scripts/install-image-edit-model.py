@@ -87,11 +87,12 @@ LIGHTNING = {
     "sha256": "a9e81a58a78f260f67b337a6f615e8fa4cd3bc79847c77b7d61a581b789b1ba8",
 }
 
-# Upstream stable-diffusion.cpp with --max-vram, --backend, --model-args and
-# Qwen-Image-Edit 2511 support. Bump deliberately; the server flags must still match.
+# Upstream stable-diffusion.cpp with --max-vram, --backend, --model-args,
+# Qwen-Image-Edit 2511, Qwen-Image 2.1 Turbo, and Fibo 2.0 Edit Turbo support.
+# Bump deliberately; the server flags must still match.
 SD_CPP = {
     "repo": "https://github.com/leejet/stable-diffusion.cpp",
-    "commit": "b13a48219d5cdf408edcb93da6cd69b612ed03d3",
+    "commit": "af25402b365a0445580db7efb289c9408ddffba3",
 }
 SD_BACKENDS = {
     "vulkan": ["-DSD_VULKAN=ON"],

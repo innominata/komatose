@@ -21,7 +21,7 @@
     onclose?: () => void;
   } = $props();
 
-  let root: HTMLDivElement | undefined;
+  let root = $state<HTMLDivElement | undefined>();
   let style = $state("");
 
   function place() {

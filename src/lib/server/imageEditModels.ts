@@ -3,6 +3,8 @@ import { IMAGE_EDIT_MODELS, type ImageEditModelId } from '../imageEdit';
 import { imageEditModelDir, imageEditModelsDir, imageEditTextEncoderDir } from './gpuMode';
 
 export const flux3Dir = () => join(imageEditModelsDir(), 'flux-3-image-klein');
+export const qwen21TurboDir = () => join(imageEditModelsDir(), 'qwen-image-2.1-turbo');
+export const fibo2TurboDir = () => join(imageEditModelsDir(), 'fibo-2.0-edit-turbo');
 
 /**
  * Where the artwork editor's weights live and how stable-diffusion.cpp must load them.
@@ -77,6 +79,32 @@ export function imageEditModelFiles(): Record<ImageEditModelId, ImageEditModelFi
       modelArgs: [],
       flags: [],
       fallback: { diffusion: 'flux3-image-klein-Q8_0.gguf', vae: 'flux2-vae.safetensors' },
+    },
+    // Qwen Image 2.1 Turbo: 7B DiT, Qwen-Image 2.1 BF16 VAE, and Qwen3-VL 8B + F16 vision projector.
+    'qwen-image-2.1-turbo': {
+      id: 'qwen-image-2.1-turbo',
+      label: 'Qwen Image 2.1 Turbo',
+      dir: qwen21TurboDir(),
+      marker: 'installed.json',
+      encoderDir: qwen21TurboDir(),
+      encoderFile: process.env.SCAN_IMAGE_EDIT_QWEN21_TURBO_TEXT_ENCODER || 'Qwen3VL-8B-Instruct-Q4_K_M.gguf',
+      encoderVisionFile: 'mmproj-Qwen3VL-8B-Instruct-F16.gguf',
+      modelArgs: [],
+      flags: ['--vae-tiling'],
+      fallback: { diffusion: 'qwen-image-2.1-turbo-Q8_0.gguf', vae: 'qwen_image_2.1_vae_bf16.safetensors' },
+    },
+    // Bria Fibo 2.0 Edit Turbo: 8B DiT, FLUX.2 VAE, and Qwen3-VL 4B + F16 vision projector.
+    'fibo-2.0-edit-turbo': {
+      id: 'fibo-2.0-edit-turbo',
+      label: 'Fibo 2.0 Edit Turbo',
+      dir: fibo2TurboDir(),
+      marker: 'installed.json',
+      encoderDir: fibo2TurboDir(),
+      encoderFile: process.env.SCAN_IMAGE_EDIT_FIBO2_TURBO_TEXT_ENCODER || 'Qwen3VL-4B-Instruct-Q8_0.gguf',
+      encoderVisionFile: 'mmproj-Qwen3VL-4B-Instruct-F16.gguf',
+      modelArgs: [],
+      flags: ['--vae-tiling'],
+      fallback: { diffusion: 'fibo2_edit_turbo-Q8_0.gguf', vae: 'flux2-vae.safetensors' },
     },
   };
 }

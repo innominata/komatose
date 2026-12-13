@@ -33,21 +33,30 @@ export async function saveImageFile(opts: {
 		throw new Error(`Unsupported image type: ${opts.mime}`);
 	}
 	const ext = EXT[opts.mime] || 'jpg';
+	const meta = await sharp(opts.bytes).metadata();
 	const safeBase = opts.originalName.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^\.+/, '') || 'image';
 	const dir = episodeDir(opts.seriesSlug, opts.episodeSlug);
 	await mkdir(dir, { recursive: true });
 	const base = `${String(opts.sortOrder + 1).padStart(2, '0')}-${safeBase.replace(/\.[^.]+$/, '')}`;
 	let filename = `${base}.${ext}`;
 	let n = 2;
-	while (existsSync(join(dir, filename))) {
-		filename = `${base}-${n}.${ext}`;
-		n += 1;
+	for (;;) {
+		const path = join(dir, filename);
+		try {
+			await writeFile(path, opts.bytes, { flag: 'wx' });
+			break;
+		} catch (e) {
+			if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+			filename = `${base}-${n}.${ext}`;
+			n += 1;
+		}
 	}
-	const path = join(dir, filename);
-	await writeFile(path, opts.bytes);
 	const orig = origImagePath(opts.seriesSlug, opts.episodeSlug, filename);
-	if (!existsSync(orig)) await writeFile(orig, opts.bytes);
-	const meta = await sharp(opts.bytes).metadata();
+	try {
+		await writeFile(orig, opts.bytes, { flag: 'wx' });
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+	}
 	return {
 		filename,
 		width: meta.width || 0,

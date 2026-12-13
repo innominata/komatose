@@ -5,9 +5,9 @@
   import AiModelPicker from "./AiModelPicker.svelte";
   import TranslationModelPicker from './TranslationModelPicker.svelte';
   import { assistantDisplayName } from "$lib/modelRegistry";
-  import { regionAiSettings, defaultReviseModels, enginesForRegionAiField, MAX_REVISE_MODELS, MAX_TRANSCRIPTION_MODELS, type RegionAiSettings } from "$lib/regionAi";
+  import { regionAiSettings, defaultReviseModels, enginesForRegionAiField, forSourceLanguage, MAX_REVISE_MODELS, MAX_TRANSCRIPTION_MODELS, type RegionAiSettings } from "$lib/regionAi";
   import type { TaskEngine, EngineModelOption } from "$lib/aiTasks";
-  import { isPageImageOnlyEngine, type TranslateEngine, type TranslateEngineInfo } from "$lib/types";
+  import { isPageImageOnlyEngine, type OcrLang, type TranslateEngine, type TranslateEngineInfo } from "$lib/types";
   import { isProofreaderId, noteProofreaderOptions, proofreaderLabel } from "$lib/proofreaders";
   import { MAX_SOURCE_REVIEWERS } from "$lib/localReviewModels";
   import { formatDuration, transcribeSetPageMs } from "$lib/modelEstimate";
@@ -26,6 +26,7 @@
     showTrigger = true,
     embedded = false,
     initialTab = "",
+    lang = null,
     onsave,
     onclose,
   }: {
@@ -37,6 +38,8 @@
     showTrigger?: boolean;
     embedded?: boolean;
     initialTab?: string;
+    /** The series' source language, for the translation choices. */
+    lang?: OcrLang | null;
     onsave: (settings: RegionAiSettings) => Promise<boolean>;
     onclose?: () => void;
   } = $props();
@@ -330,7 +333,7 @@
     return draft.reviewers.some(reviewer => reviewer.engine === model.id || reviewer.model === model.id);
   }
   function translateChoices(savedId?: string) {
-    return enginesForRegionAiField("translate", enginesSnapshot, savedId);
+    return forSourceLanguage(enginesForRegionAiField("translate", enginesSnapshot, savedId), lang);
   }
   function customizeReviseCouncil() {
     draft.reviseModels = defaultReviseModels(draft.translate, draft.proofread).map((model) => ({ ...model }));
@@ -483,6 +486,7 @@
           value={draft.translate}
           onchange={(value) => { draft.translate = value; }}
           engines={enginesSnapshot}
+          {lang}
           lockEngineList
           onenginesrefresh={refreshLiveEngines}
           modelLabel="Translation model"

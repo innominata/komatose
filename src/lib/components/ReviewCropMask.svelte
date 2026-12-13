@@ -259,15 +259,20 @@
   }
 
   $effect(() => {
+    let cancelled = false;
     const url = cropUrl;
     const image = new Image();
     image.decoding = "async";
     image.onload = () => {
+      if (cancelled) return;
       crop = image;
       sizeCanvases(image.naturalWidth, image.naturalHeight);
       if (maskUrl && !autodetect && !trace) void loadMask(maskUrl);
     };
     image.src = url;
+    return () => {
+      cancelled = true;
+    };
   });
 
   $effect(() => {

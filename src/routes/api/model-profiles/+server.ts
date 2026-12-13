@@ -1,6 +1,6 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
-import { fail, messageOf, requireEdit, requireUser, statusOf } from '$lib/server/http';
+import { fail, messageOf, requireEdit, requireManageUsers, requireUser, statusOf } from '$lib/server/http';
 import { applyModelProfileAction } from '$lib/server/modelProfileStore';
 import { ModelProfileError } from '$lib/modelProfiles';
 
@@ -16,7 +16,7 @@ export const GET: RequestHandler = async ({ locals }) => {
 
 export const POST: RequestHandler = async ({ locals, request }) => {
 	try {
-		requireEdit(requireUser(locals.user));
+		requireManageUsers(requireUser(locals.user));
 		const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
 		const result = applyModelProfileAction(String(body.action || ''), body);
 		return json({ ok: true, ...result });

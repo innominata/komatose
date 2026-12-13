@@ -691,7 +691,9 @@ export function resolveDevice(runtime: DeviceRuntime, choice: string | undefined
 
 /** `-dev`/`-ngl` for llama-server; CPU keeps every layer off the GPU. */
 export function llamaDeviceArgs(device: ResolvedDevice, gpuLayers = 999): string[] {
-	return device.kind === 'gpu' ? ['-dev', device.name, '-ngl', String(gpuLayers)] : ['-dev', 'none', '-ngl', '0'];
+	if (device.kind !== 'gpu') return ['-dev', 'none', '-ngl', '0'];
+	// A negative count leaves -ngl unset, so llama.cpp's own fit places the layers and experts.
+	return gpuLayers < 0 ? ['-dev', device.name] : ['-dev', device.name, '-ngl', String(gpuLayers)];
 }
 
 /** Environment that pins a PyTorch child to one GPU, or hides every GPU for CPU. */

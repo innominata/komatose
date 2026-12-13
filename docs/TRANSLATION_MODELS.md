@@ -11,6 +11,9 @@ Other task models retain their existing choices.
 | `hy-mt2-manga-v5` | Hy-MT2 1.8B JP Manga Finetune v5 | Japanese → English | Publisher's Q4_K_M GGUF; installer provided |
 | `hy-mt2-1.8b-q4` | Hy-MT2 1.8B Q4_K_M | Japanese/Korean → English | Tencent official GGUF; installer provided |
 | `hy-mt2-7b-q4` | Hy-MT2 7B Q4_K_M | Japanese/Korean → English | Tencent's stock Hy-MT2-7B GGUF; installer provided |
+| `hy-mt3-7b-q4` | Hy-MT3 7B IQ4_XS | Japanese/Korean → English | mradermacher imatrix IQ4_XS GGUF of tencent/Hy-MT3-7B (4.17 GB, the smallest Q4); installer provided |
+| `hy-mt3-30b-a3b-q4` | Hy-MT3 30B-A3B IQ4_XS | Japanese/Korean → English | mradermacher imatrix IQ4_XS GGUF of tencent/Hy-MT3-30B-A3B (16.1 GB); experts in RAM; installer provided |
+| `kanana-2-30b-a3b-q4` | Kanana 2 30B-A3B instruct Q4_K_M | Korean → English | deul's Q4_K_M GGUF of kakaocorp/kanana-2-30b-a3b-instruct-2601 (18.6 GB); experts in RAM; installer provided. Kanana license |
 | `translategemma-4b-q4` | TranslateGemma 4B Q4_K_M | Japanese/Korean → English | mradermacher Q4_K_M GGUF of google/translategemma-4b-it; installer provided |
 | `translategemma-12b-q4` | TranslateGemma 12B Q4_K_M | Japanese/Korean → English | mradermacher Q4_K_M GGUF of google/translategemma-12b-it; installer provided |
 | `shisa-v2.1-qwen3-8b-q4` | Shisa v2.1 Qwen3 8B Q4_K_M | Japanese → English | mradermacher Q4_K_M GGUF of shisa-ai/shisa-v2.1-qwen3-8b; installer provided |
@@ -40,6 +43,9 @@ python3 scripts/install-translation-models.py --model cat-translate-7b-q4
 python3 scripts/install-translation-models.py --model hy-mt2-manga-v5
 python3 scripts/install-translation-models.py --model hy-mt2-1.8b-q4
 python3 scripts/install-translation-models.py --model hy-mt2-7b-q4
+python3 scripts/install-translation-models.py --model hy-mt3-7b-q4
+python3 scripts/install-translation-models.py --model hy-mt3-30b-a3b-q4
+python3 scripts/install-translation-models.py --model kanana-2-30b-a3b-q4
 python3 scripts/install-translation-models.py --model translategemma-4b-q4
 python3 scripts/install-translation-models.py --model translategemma-12b-q4
 python3 scripts/install-translation-models.py --model shisa-v2.1-qwen3-8b-q4
@@ -58,6 +64,24 @@ CTranslate2 `model.bin` (1.10 GB), vocabularies, and SentencePiece models from
 (`uv pip` when `uv` is on PATH, because `uv venv` does not ship a `pip` module). Imsbee
 downloads `sentence-base/best.pt` (1.07 GB) and `tokenizer.json`, pinned to revision
 `d21a8e314fcd9d68a27766217012c479cdf9cc81`. Each download checks size and SHA256.
+
+Hy-MT3 and Kanana were chosen for low VRAM over accuracy. Hy-MT3 7B is pinned to
+`mradermacher/Hy-MT3-7B-i1-GGUF` revision `9426810141f5ab1052a4e623bb12f4f30879c83d` and
+Hy-MT3 30B-A3B to `mradermacher/Hy-MT3-30B-A3B-i1-GGUF` revision
+`5673c869ca901b0bab3c4b91765dcd9693178e2f`, both the imatrix IQ4_XS quant (Tencent's own
+GGUFs offer only Q4_K_M at 5.15 and 19.5 GB). Kakao publishes no GGUF of Kanana 2
+30B-A3B and nobody has published a Q2 of the instruct model; the installer uses
+`deul/Kanana-2-30b-a3b-instruct-2601-GGUF` revision `075f9674fcd758dd7d6e30298d2ef4d1b27b028e`.
+Hy-MT3 uses the same prompt as Hy-MT2; the 30B-A3B uses Tencent's sampling for it
+(top-p 1, no top-k, no repeat penalty). Kanana is a general Korean/English chat model and is
+told to translate manhwa lettering, as Shisa is for Japanese.
+
+The two 30B-A3B models are mixture-of-experts: about 3B of their 30B parameters work on
+each token. On a GPU they run with llama-server `--cpu-moe`, keeping the expert weights in
+system RAM (about 15 and 17 GB) and putting only attention, shared weights and the cache on
+the GPU (a few GB). Translation is slower than with everything on the GPU. Set
+`SCAN_TRANSLATION_HY3_30_CPU_MOE=0` or `SCAN_TRANSLATION_KANANA_CPU_MOE=0` to load all of it
+on a GPU that has room. Hy-MT3 30B-A3B needs a llama.cpp with the `hy_v3` architecture.
 
 Hy-MT and Shisa use the existing llama-server. Imsbee, Opus-MT, and Sugoi use the
 Hayai review Python environment. Sugoi needs `ctranslate2` and `sentencepiece`
