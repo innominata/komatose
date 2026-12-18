@@ -11,7 +11,7 @@ import {
   type CleanScope,
 } from "../director";
 import type { LineRow } from "../types";
-import { pageArtwork, type PageData, type RegionData } from "../workflow";
+import { pageArtwork, pageStepStamp, type PageData, type RegionData } from "../workflow";
 import { maskInputs } from "../maskDiagnostics";
 import { maskRegion } from "../maskRegions";
 import {
@@ -206,7 +206,7 @@ export async function cleanDirectorPage(
       reason: "Waiting for text work to settle these regions before cleaning them",
     });
   const lines = active.filter((line) => !deferredIds.includes(line.id));
-  if (!lines.length) return deferredIds.length ? { deferred: deferredIds } : undefined;
+  if (!lines.length && deferredIds.length) return { deferred: deferredIds };
   const initial = pageDoc();
   if (!initial.data.prepared || !pageArtwork(initial.data))
     throw new WorkflowError("Prepare the page before cleaning");
@@ -303,11 +303,37 @@ export async function cleanDirectorPage(
       polygon: maskRegion(line, regionDoc(line.id).data),
     });
   const stamp = initial.data.directorCleaning;
+  // Rechecking an automatic pass must revoke its old completion until the current
+  // pixels pass again. A failed or interrupted recheck cannot leave Clean done.
+  if (initial.data.cleanApproved && stamp?.verified) {
+    await ctx.authorize();
+    await auditedDirectorOperation(ctx.run.id, ctx.episode.id, imageId,
+      "Recheck automatic cleaning completion", () => {
+        assertCurrent();
+        const doc = pageDoc();
+        putDoc(ctx.episode.id, doc.id, {
+          ...doc.data, cleanApproved: false,
+          completed: { ...doc.data.completed, clean: undefined },
+          directorCleaning: { ...stamp, verified: false },
+        }, doc.revision);
+      });
+    fingerprint = pageFingerprint(ctx.episode.id, imageId);
+  }
   const completed = new Map<
     string,
     { geometry: string; method: string; bubbleToolsOnly?: boolean; balloonEditorFallback?: boolean }
   >();
-  const pending = new Set(initial.data.pendingCleanRegions || []);
+  // Pending regions are Director's verdict on the artwork it last saved. Once someone
+  // has changed that artwork (a manual clean), the list no longer describes the page:
+  // the current pixels are checked like any other region's before anything is repainted.
+  // Regions Director queued itself without a saved clean (added or restored ones) keep it.
+  const artworkUnchanged = !stamp || stamp.raw !== raw || stamp.artwork === current;
+  const pending = new Set(artworkUnchanged ? initial.data.pendingCleanRegions || [] : []);
+  if (!artworkUnchanged && initial.data.pendingCleanRegions?.length)
+    emit("clean:pending-rechecked", {
+      regionIds: initial.data.pendingCleanRegions,
+      reason: "Artwork changed since Director's last clean; checking the current pixels instead of the saved pending list",
+    });
   const unsafeBubbleCheckpoints =
     stamp?.raw === raw && stamp.artwork === current && (scope.easy || scope.hard)
       ? lines.filter(
@@ -568,9 +594,12 @@ export async function cleanDirectorPage(
     const outsideRegion = target && { id:target.id,box:[target.x,target.y,target.w,target.h],bubbleToolsOnly:false };
     if (outside && target && artifact !== raw) {
       // A model shown only the clean can take a smudge for the artwork's own shading.
-      // Measured: a repaint far busier than the art around it is a blotch.
+      // Density can also be intact hair, clothing folds or reconstructed line art.
+      // Existing artwork must reach the clean-only and preservation reviews before
+      // deciding whether to repaint it; density alone cannot prove it needs cleaning.
+      // Keep the candidate guard for newly generated repaints.
       const structure = await repaintStructure(images[2], images[3]);
-      if (structure.ratio >= BLOTCH_RATIO) {
+      if (structure.ratio >= BLOTCH_RATIO && artifact !== base) {
         const reason = `The repainted area has ${structure.ratio.toFixed(1)}x the edge structure of the artwork around it: blotches or smears were left where the lettering was`;
         artworkRepairs.set(target.id, reason);
         for (const hash of [raw, base, artifact]) directorAsset(ctx.run.id, hash);
@@ -691,7 +720,8 @@ export async function cleanDirectorPage(
       completed.delete(line.id);
       pending.add(line.id);
       rejectedArtwork.push(line.id);
-    } else if (!pending.has(line.id) && !completed.has(line.id)) {
+    } else {
+      pending.delete(line.id);
       completed.set(line.id, {
         geometry: signature(line), method: "existing", bubbleToolsOnly: false,
       });
@@ -716,11 +746,52 @@ export async function cleanDirectorPage(
       reason: rejectedArtwork.map((id) => artworkRepairs.get(id)).join("; "),
     });
   }
+  // Clear pending entries disproved by the current pixels, so a
+  // later stage does not reopen cleaning for regions that are already clean.
+  const settleStalePending = async (regionIds: string[]) => {
+    const stale = initial.data.pendingCleanRegions?.filter((id) => regionIds.includes(id)) ?? [];
+    if (!stale.length) return;
+    const regions = new Map(completed);
+    for (const line of lines)
+      if (regionIds.includes(line.id) && !regions.has(line.id))
+        regions.set(line.id, { geometry: signature(line), method: "existing", bubbleToolsOnly: bubbleToolsOnly(line) });
+    await ctx.authorize();
+    await auditedDirectorOperation(ctx.run.id, ctx.episode.id, imageId,
+      "Record existing artwork as clean", () => {
+        assertCurrent();
+        const doc = pageDoc();
+        const left = (doc.data.pendingCleanRegions || []).filter((id) => !stale.includes(id));
+        putDoc(ctx.episode.id, doc.id, {
+          ...doc.data,
+          pendingCleanRegions: left.length ? left : undefined,
+          directorCleaning: { raw, artwork: current, regions: Object.fromEntries(regions) },
+        }, doc.revision);
+      });
+    fingerprint = pageFingerprint(ctx.episode.id, imageId);
+  };
+  const finishVerified = async (reason: string) => {
+    await ctx.authorize();
+    await auditedDirectorOperation(ctx.run.id, ctx.episode.id, imageId,
+      "Mark verified cleaning done", () => {
+        assertCurrent();
+        const doc = pageDoc();
+        const data: PageData = {
+          ...doc.data,
+          cleanApproved: true,
+          pendingCleanRegions: undefined,
+          directorCleaning: { raw, artwork: current, verified: true, regions: Object.fromEntries(completed) },
+        };
+        data.completed = { ...data.completed, clean: pageStepStamp("clean", data, [], [], []) };
+        putDoc(ctx.episode.id, doc.id, data, doc.revision);
+      });
+    fingerprint = pageFingerprint(ctx.episode.id, imageId);
+    emit("clean:result", { method: "verified", safe: true, remainingRegionIds: [], reason });
+  };
   // Existing pixels are evidence, not a claim that an old cleaning job succeeded.
   if (
     !pending.size &&
-    !findings &&
-    (initial.data.cleaned || initial.data.cleanBase)
+    !deferredIds.length &&
+    !findings
   ) {
     const review = await inspect(current, current, "existing");
     if (review.safe) {
@@ -728,6 +799,9 @@ export async function cleanDirectorPage(
         stage: "clean",
         reason: "Existing artwork passed whole-page cleaning verification",
       });
+      for (const line of lines)
+        completed.set(line.id, completed.get(line.id) ?? { geometry: signature(line), method: "existing", bubbleToolsOnly: bubbleToolsOnly(line) });
+      await finishVerified("Current artwork needs no further cleaning; verification passed");
       return;
     }
     const revoked: string[] = [];
@@ -775,15 +849,16 @@ export async function cleanDirectorPage(
     }
   }
   for (const line of lines) {
-    if (completed.has(line.id) || pending.has(line.id)) continue;
+    if (completed.has(line.id)) continue;
     const review = await inspect(current, current, "existing", line);
-    if (review.safe)
+    if (review.safe) {
+      pending.delete(line.id);
       completed.set(line.id, {
         geometry: signature(line),
         method: "existing",
         bubbleToolsOnly: bubbleToolsOnly(line),
       });
-    else if (regionDoc(line.id).data.locked)
+    } else if (regionDoc(line.id).data.locked)
       emit("clean:retry", {
         method: "locked-region",
         regionIds: [line.id],
@@ -1681,6 +1756,7 @@ export async function cleanDirectorPage(
     }
     return disputed;
   };
+  await settleStalePending([...completed.keys()]);
   if (deferredIds.length) {
     // Deferred regions still hold their lettering: the whole page is verified by the
     // pass that cleans them.
@@ -1692,7 +1768,7 @@ export async function cleanDirectorPage(
     });
     return { deferred: deferredIds };
   }
-  if (!fullScope) {
+  if (!fullScope && lines.some((line) => !completed.has(line.id))) {
     // Unselected regions still hold source lettering, so a whole-page
     // verification cannot pass until every cleaning task has run.
     emit("clean:result", {
@@ -1737,10 +1813,5 @@ export async function cleanDirectorPage(
       );
     }
   }
-  emit("clean:result", {
-    method: "progressive",
-    safe: true,
-    remainingRegionIds: [],
-    reason: "All active regions passed cleaning verification",
-  });
+  await finishVerified("All active regions passed cleaning verification");
 }

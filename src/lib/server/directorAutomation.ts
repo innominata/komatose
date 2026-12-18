@@ -1983,7 +1983,10 @@ async function clean(
   scope?: CleanScope,
 ) {
   // A page the user marked cleaning done keeps its artwork: no stage or repair repaints it.
-  if (cleanComplete(ctx.episode.id, imageId)) {
+  const page = getDoc<PageData>(`page:${imageId}`, {}).data;
+  const automaticallyVerified = page.directorCleaning?.verified === true &&
+    page.directorCleaning.raw === page.prepared && page.directorCleaning.artwork === pageArtwork(page);
+  if (cleanComplete(ctx.episode.id, imageId) && !automaticallyVerified) {
     emit(ctx, imageId, "stage:reused", { stage: "clean", reason: "Cleaning is marked done" });
     return undefined;
   }

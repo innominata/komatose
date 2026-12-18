@@ -8,6 +8,10 @@
 	import FontLibrary from '$lib/components/FontLibrary.svelte';
 
 	let { data, form } = $props();
+	let nextChapter = $derived(data.episodes.reduce((next: number, episode: { title: string }) => {
+		const match = episode.title.trim().match(/^(?:ch(?:apter)?\.?\s*)?(\d+)(?:\.\d+)?(?:$|\s|:|-)/i);
+		return match ? Math.max(next, Number(match[1]) + 1) : next;
+	}, 1));
 	let typeRevision = $state(data.typeRevision);
 	let backingUp = $state(false);
 	let uploadSizing = $state<string>(data.uploadSlice?.sizing ?? '');
@@ -120,7 +124,7 @@
 	</div>
 	{#if data.canUpload}
 		<form method="POST" action="?/createEpisode" use:enhance class="d-flex gap-2">
-			<input class="form-control" name="title" placeholder="Chapter number" required />
+			<input class="form-control" name="title" value={nextChapter} placeholder="Chapter number" required />
 			<button class="btn-hud" type="submit">Add chapter</button>
 		</form>
 	{/if}

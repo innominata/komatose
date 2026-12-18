@@ -1,5 +1,5 @@
 import type { LineRow } from './types';
-import type { Point } from './workflow';
+import type { Point, RegionData } from './workflow';
 
 type Bounds = Pick<LineRow, 'x' | 'y' | 'w' | 'h'>;
 
@@ -22,6 +22,17 @@ export function regionRectangle(line: Bounds): Point[] {
   const x = line.x ?? 0, y = line.y ?? 0;
   const w = line.w ?? 0.2, h = line.h ?? 0.1;
   return [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }];
+}
+
+/** Detection can save the lettering box as a placeholder when no interior was found. */
+export function needsBubbleFit(line: Bounds, region: RegionData): boolean {
+  const points = region.polygon;
+  if (!points?.length) return true;
+  if (region.detectionKind !== "bubble" || region.geometryApproved || region.boxed ||
+      region.geometryConfidence || points.length !== 4) return false;
+  return regionRectangle(line).every(({ x, y }, i) =>
+    Math.abs(points[i].x - x) < 1e-8 && Math.abs(points[i].y - y) < 1e-8
+  );
 }
 
 /** Slide typeset geometry without clipping it to the page. */

@@ -67,3 +67,14 @@ test('GPU memory from DRM fdinfo counts each client once per card', async () => 
 	assert.equal(used.get('0000:03:00'), 2048);
 	assert.equal(used.get('0000:07:00'), 1);
 });
+
+test('an idle editor can be unloaded for another; one with a run on it or queued cannot', async () => {
+	const { editorInUse } = await import('../src/lib/server/imageEdit');
+	// Started by hand and idle: not in use, so a cleaning run on another editor may unload it.
+	assert.equal(editorInUse([{ activeRuns: 0, pending: 0 }]), false);
+	assert.equal(editorInUse([{ activeRuns: 1, pending: 0 }]), true);
+	// A queued run holds it too, so a batch is not unloaded between two pages.
+	assert.equal(editorInUse([{ activeRuns: 0, pending: 2 }]), true);
+	// Editors sharing one sd-server count together.
+	assert.equal(editorInUse([{ activeRuns: 0, pending: 0 }, { activeRuns: 1, pending: 0 }]), true);
+});

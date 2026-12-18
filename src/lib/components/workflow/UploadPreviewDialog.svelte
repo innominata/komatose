@@ -5,6 +5,7 @@
   // cancels before carrying on.
   let {
     files = $bindable([]),
+    showAddImages = false,
     busy = false,
     pageMode = "pages",
     insertLabel = "",
@@ -15,6 +16,7 @@
     onaddfiles,
   }: {
     files?: File[];
+    showAddImages?: boolean;
     busy?: boolean;
     pageMode?: "pages" | "strip";
     insertLabel?: string;
@@ -35,7 +37,7 @@
   }
 
   $effect(() => {
-    const open = files.length > 0;
+    const open = files.length > 0 || showAddImages;
     if (!dialog) return;
     if (open && !dialog.open) {
       try { dialog.showModal(); } catch { dialog.setAttribute("open", ""); }
@@ -62,17 +64,26 @@
 <dialog
   class="hud-modal hud-dialog-controls upload-preview"
   bind:this={dialog}
+  ondragover={(e) => e.preventDefault()}
+  ondrop={(e) => {
+    e.preventDefault();
+    if (!busy && e.dataTransfer?.files.length) onaddfiles([...e.dataTransfer.files]);
+  }}
   aria-labelledby="upload-preview-title"
   data-find="upload-preview"
   oncancel={(e) => { e.preventDefault(); if (!busy) oncancel(); }}
 >
   <header class="hud-window-bar">
-    <h3 id="upload-preview-title">Add {files.length} image{files.length === 1 ? "" : "s"}</h3>
+    <h3 id="upload-preview-title">{files.length ? `Add ${files.length} image${files.length === 1 ? "" : "s"}` : "Add images"}</h3>
   </header>
   <div class="body">
     <p class="hint">
-      Check the order below — this is the reading order the pages will get{insertLabel ? `, ${insertLabel}` : ""}.
+      {#if !files.length}
+        Choose or drop images, PSDs, or a ZIP or CBZ archive here. You can review the page order before uploading.
+      {:else}
+        Check the order below — this is the reading order the pages will get{insertLabel ? `, ${insertLabel}` : ""}.
       {pageMode === "strip" ? "Short uploads are automatically joined into strips." : "Each image becomes its own page."}
+      {/if}
     </p>
     {#if duplicateWarning}<p class="warning" role="status">{duplicateWarning}</p>{/if}
     {#if error}<p class="failure" role="alert">{error}</p>{/if}
@@ -95,15 +106,17 @@
     </ol>
     <div class="hud-modal-actions">
       <label class="btn-hud-ghost more">
-        Add more…
+        {files.length ? "Add more…" : "Choose files…"}
         <input type="file" accept={PAGE_FILE_ACCEPT} multiple disabled={busy}
           onchange={(e) => { onaddfiles([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} />
       </label>
       <span class="spacer"></span>
       <button class="btn-hud-ghost" type="button" disabled={busy} onclick={oncancel}>Cancel</button>
-      <button class="btn-hud" type="button" disabled={busy || !files.length} onclick={onupload}>
+      {#if files.length}
+      <button class="btn-hud" type="button" disabled={busy} onclick={onupload}>
         {busy ? "Uploading…" : `Upload ${files.length} image${files.length === 1 ? "" : "s"}`}
       </button>
+      {/if}
     </div>
   </div>
 </dialog>

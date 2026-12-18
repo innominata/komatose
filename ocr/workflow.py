@@ -898,7 +898,8 @@ def geometry(img, req):
         divided, _ = split_interior(interior, box, neighbors)
         # A closed ring already proves the enclosure, so a scalloped or burst
         # balloon may be less convex than a flood is allowed to be.
-        if not _plausible_interior(divided, box, gray, .85 if sealed else .92):
+        solidity = .82 if req.get("kind") == "bubble" else .85
+        if not _plausible_interior(divided, box, gray, solidity if sealed else .92):
             interior = None
             continue
         from_ring = sealed

@@ -3,7 +3,7 @@ import type { LineRow } from "./types";
 import { canonicalModelId } from "./samTsL";
 import type { RegionData } from "./workflow";
 
-export const DIRECTOR_VERSION = 18;
+export const DIRECTOR_VERSION = 19;
 export function currentDirectorPresentation(
   line: LineRow,
   data: RegionData,

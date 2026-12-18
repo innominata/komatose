@@ -555,7 +555,7 @@ async function runPage(
   };
 }
 
-test("v2 runs without Clean completion and never grants human approval", async () => {
+test("Director records verified Clean completion without approving text or geometry", async () => {
   const page = await seedChapter("unattended", 2);
   const result = await runPage(page);
   assert.equal(
@@ -564,8 +564,9 @@ test("v2 runs without Clean completion and never grants human approval", async (
     result.overview.pages[0].detail,
   );
   const doc = getDoc<any>(`page:${page.imageId}`, {}).data;
-  assert.equal(doc.cleanApproved, undefined);
-  assert.equal(doc.completed, undefined);
+  assert.equal(doc.cleanApproved, true);
+  assert.equal(doc.completed.clean, pageStepStamp("clean", doc, [], [], []));
+  assert.equal(doc.completed.typeset, undefined);
   assert.notEqual((await listLines(page.episode.id))[0].status, "approved");
   assert.notEqual(
     getDoc<any>(`region:${page.lineId}`, {}).data.geometryApproved,
@@ -1196,7 +1197,7 @@ test("a chapter run covers only the ticked pages", async () => {
   assert.notEqual(result.pages.find((p) => p.id === "unticked-page")?.state, "unresolved", "the unticked page was not run");
 });
 
-test("a textless raw upload is visually checked and stays without human completion", async () => {
+test("a textless raw upload is visually checked and marked Clean done", async () => {
   const page = await seedChapter("blank-page", 6);
   sqlite.prepare("DELETE FROM lines WHERE episode_id=?").run(page.episode.id);
   const result = await runPage(page);
@@ -1209,8 +1210,8 @@ test("a textless raw upload is visually checked and stays without human completi
     result.overview.events.some((event) => event.kind === "page:empty"),
   );
   assert.equal(
-    getDoc<any>(`page:${page.imageId}`, {}).data.completed,
-    undefined,
+    cleanComplete(page.episode.id, page.imageId),
+    true,
   );
 });
 
@@ -1258,8 +1259,8 @@ test("visual detection fills a raw page in series reading order and remains undo
       ),
     );
     assert.equal(
-      getDoc<any>(`page:${page.imageId}`, {}).data.completed,
-      undefined,
+      cleanComplete(page.episode.id, page.imageId),
+      true,
     );
     undoDirector({ episodeId: page.episode.id, runId: result.runId });
     assert.equal((await listLines(page.episode.id)).length, 0);
@@ -1285,6 +1286,9 @@ test("Director adds missed regions to a partially detected page, cleans them, an
   const normal = respond;
   let scans = 0;
   respond = (purpose, data) => {
+    if (purpose === "inspect-cleaning" && data.method === "existing" && data.scope === "region" &&
+      data.regions.some((region:any) => region.id !== page.lineId))
+      return {safe:false,problem:"remaining-text",reason:"New region still contains source lettering"};
     if (purpose === "inspect-region-coverage") {
       scans++;
       assert.ok(data.existing.some((r: any) => r.id === oldLine.id));
@@ -1374,8 +1378,8 @@ test("Director adds missed regions to a partially detected page, cleans them, an
     assert.ok(saved.cleaned);
     assert.equal(saved.previousArtwork, page.artwork);
     assert.equal(saved.pendingCleanRegions, undefined);
-    assert.equal(saved.cleanApproved, false);
-    assert.equal(saved.completed, undefined);
+    assert.equal(saved.cleanApproved, true);
+    assert.equal(cleanComplete(page.episode.id,page.imageId),true);
     assert.ok(
       result.overview.events.some(
         (e) => e.kind === "region:created" && e.detail.lineId === added.id,
@@ -1411,6 +1415,9 @@ test("final QA can request creation of a missing region without inventing an exi
   let scans = 0,
     checks = 0;
   respond = (purpose, data) => {
+    if (purpose === "inspect-cleaning" && data.method === "existing" && data.scope === "region" &&
+      data.regions.some((region:any) => region.id !== page.lineId))
+      return {safe:false,problem:"remaining-text",reason:"New region still contains source lettering"};
     if (purpose === "inspect-region-coverage") {
       scans++;
       if (scans === 1) return { regions: [] };
@@ -1937,8 +1944,8 @@ test("a configured compatible fallback completes QA when the primary proofreader
     const result = await directorOverviewAsync(page.episode.id, runId);
     assert.equal(result.pages[0].state, "passed", result.pages[0].detail);
     assert.equal(
-      getDoc<any>(`page:${page.imageId}`, {}).data.completed,
-      undefined,
+      cleanComplete(page.episode.id, page.imageId),
+      true,
     );
   } finally {
     const current = getDoc<any>("series:s", {});
@@ -2020,7 +2027,7 @@ test("undo after an interrupted operation restores committed changes and preserv
   );
 });
 
-test("cleaning uses a verified mask, preserves outside pixels and never approves its own work", async () => {
+test("cleaning uses a verified mask, preserves outside pixels and records Clean completion", async () => {
   await fixturePasses('lama-manga',['inpaint']);
   const page = await seedChapter("cleaning-pipeline", 7);
   const doc = getDoc<any>(`page:${page.imageId}`, {});
@@ -2067,7 +2074,13 @@ test("cleaning uses a verified mask, preserves outside pixels and never approves
     .run(page.episode.id, page.imageId, runId);
   const { runAutomationPage } =
     await import("../src/lib/server/directorAutomation");
-  const result = await withDirector(
+  const previousRespond = respond;
+  respond = (purpose, data) => purpose === "inspect-cleaning" && data.method === "existing" && data.scope === "region"
+    ? { safe: false, problem: "remaining-text", reason: "Source lettering requires cleaning" }
+    : previousRespond(purpose, data);
+  let result;
+  try {
+    result = await withDirector(
     { runId, episodeId: page.episode.id, imageId: page.imageId },
     () =>
       runAutomationPage(
@@ -2094,11 +2107,15 @@ test("cleaning uses a verified mask, preserves outside pixels and never approves
         page.imageId,
       ),
   );
+  } finally {
+    respond = previousRespond;
+  }
   assert.deepEqual(result.findings, []);
   const saved = getDoc<any>(`page:${page.imageId}`, {}).data;
-  assert.equal(saved.cleanApproved, false);
+  assert.equal(saved.cleanApproved, true);
   assert.equal(saved.maskApproved, false);
-  assert.equal(saved.completed, undefined);
+  assert.equal(saved.completed.clean, pageStepStamp("clean", saved, [], [], []));
+  assert.equal(saved.completed.typeset, undefined);
   const { readAsset } = await import("../src/lib/server/workflowStore");
   const { data, info } = await sharp(await readAsset(saved.cleaned))
     .raw()
@@ -2748,6 +2765,48 @@ test("pixel residue revokes an old clean checkpoint and rechecks connected lobes
     assert.ok(reviews.every(r=>r.method!=='existing'||r.scope!=='whole-page'),'The initial false-positive pass is vetoed by pixels before invoking the visual model');
     sqlite.prepare("UPDATE director_runs SET state='completed' WHERE id=?").run(runId);updateJob(runId,'completed',{});
   });
+});
+
+test("a manual clean after Director's last clean is checked before anything is repainted",async()=>{
+  const {cleanDirectorPage}=await import('../src/lib/server/directorCleaning');
+  const {readAsset}=await import('../src/lib/server/workflowStore');
+  const {digest}=await import('../src/lib/server/directorMemory');
+  const svg=(content:string)=>Buffer.from(`<svg width="500" height="360"><rect width="500" height="360" fill="#8099aa"/><path d="M220 115 C170 55 60 90 60 170 C60 250 180 285 230 225 C300 285 400 250 400 170 C400 90 290 65 220 115Z" fill="white" stroke="black" stroke-width="4"/>${content}</svg>`);
+  const page=await seedChapter('manual-clean-pending',34);
+  const box=[.17,.36,.22,.16];
+  sqlite.prepare('UPDATE lines SET x=?,y=?,w=?,h=? WHERE id=?').run(...box,page.lineId);
+  const region=getDoc<any>(`region:${page.lineId}`,{});
+  putDoc(page.episode.id,region.id,{...region.data,detectionKind:'bubble'},region.revision);
+  const raw=await storeAsset(await sharp(svg('<text x="90" y="180" font-size="28">HELLO</text>')).png().toBuffer());
+  // Director's last pass left the lettering half cleaned and the region pending...
+  const directorArtwork=await storeAsset(await sharp(svg('<text x="90" y="180" font-size="28">HE</text>')).png().toBuffer());
+  // ...then a person cleaned it by hand.
+  const manual=await storeAsset(await sharp(svg('')).png().toBuffer());
+  const doc=getDoc<any>(`page:${page.imageId}`,{});
+  putDoc(page.episode.id,doc.id,{prepared:raw,preparedAt:1,cleaned:manual,pendingCleanRegions:[page.lineId],
+    directorCleaning:{raw,artwork:directorArtwork,regions:{}}},doc.revision);
+  const runId=createJob(page.episode.id,'director',{});
+  sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,9,'{}')")
+    .run(runId,page.episode.id,user.id,JSON.stringify(selected),JSON.stringify(selected),JSON.stringify([page.imageId]));
+  const operations:any[]=[],purposes:string[]=[];
+  const imageOperation=async(payload:any)=>{operations.push(payload);return {artifact:manual,result:{pixels:0}};};
+  const call=(async(purpose:string)=>{
+    purposes.push(purpose);
+    if(purpose==='inspect-cleaning')return{safe:true,problem:'none',reason:'Clean'};
+    throw new Error(`Unexpected ${purpose}`);
+  }) as any;
+  const ctx:any={run:{id:runId,episode_id:page.episode.id,policy:'{}'},series:page.series,episode:page.episode,user,signal:new AbortController().signal,authorize:async()=>{},imageOperation};
+  await withDirector({runId,episodeId:page.episode.id,imageId:page.imageId},()=>cleanDirectorPage(ctx,page.imageId,call,0));
+  assert.ok(!purposes.includes('plan-balloon-fills'),'Clean artwork is never planned for a balloon fill');
+  assert.equal(operations.filter(p=>p.cmd==='bubble-fill'||p.cmd==='clean').length,0,'Clean artwork is never repainted');
+  const saved=getDoc<any>(`page:${page.imageId}`,{}).data;
+  assert.equal(saved.cleaned,manual);
+  assert.equal(saved.pendingCleanRegions,undefined,'The disproved pending list is cleared');
+  assert.equal(saved.directorCleaning.artwork,manual);
+  assert.equal(saved.directorCleaning.regions[page.lineId].method,'existing');
+  assert.equal(cleanComplete(page.episode.id,page.imageId),true);
+  assert.equal(digest(await readAsset(saved.cleaned)),digest(await readAsset(manual)));
+  sqlite.prepare("UPDATE director_runs SET state='completed' WHERE id=?").run(runId);updateJob(runId,'completed',{});
 });
 
 test("adopted generated types prevent destructive undo and roll back the whole undo transaction", async () => {
@@ -3544,7 +3603,7 @@ test("previous Director passes become stale, while interrupted v2 runs still res
   assert.equal(result.pages[0].state, "passed", result.pages[0].detail);
   assert.equal(
     getDoc<any>(`page:${page.imageId}`, {}).data.cleanApproved,
-    undefined,
+    true,
   );
 });
 
@@ -4136,6 +4195,10 @@ test('a provisional machine exclusion is restored from the raw proofreader befor
   const doc=getDoc<any>(`region:${page.lineId}`,{});
   putDoc(page.episode.id,doc.id,{...doc.data,directorDetectionReview:{runId:'old',lineRevision:row.revision,verdict:'non-text',duplicateOf:'',evidence:'Old machine mistake'}},doc.revision);
   await savedRawProofread(page,`Region ${page.lineId}: Original source: 스윽; English: Slide...`);
+  const normal=respond;
+  respond=(purpose,data)=>purpose==='inspect-cleaning' && data.method==='existing' && data.scope==='region'
+    ? {safe:false,problem:'remaining-text',reason:'Restored source lettering requires cleaning'}
+    : normal(purpose,data);
   try {
     const result=await runPage(page);
     assert.equal(result.overview.pages[0].state,'passed',result.overview.pages[0].detail);
@@ -4144,7 +4207,7 @@ test('a provisional machine exclusion is restored from the raw proofreader befor
     assert.equal(getDoc<any>(`region:${page.lineId}`,{}).data.directorDetectionReview,undefined);
     assert.equal((await listLines(page.episode.id)).length,1);
     assert.equal((await masks.calls()).filter(p=>p.detect).length,1);
-  } finally {masks.restore();}
+  } finally {respond=normal;masks.restore();}
 });
 
 test('a human exclusion remains protected when the proofreader reports text there',async()=>{
@@ -4604,6 +4667,8 @@ test("partial cleaning verifies aligned crops of pending regions before committi
   const normal = respond, start=requests.length;
   let inspections=0;
   respond=(purpose,data)=>{
+    if(purpose==='inspect-cleaning' && data.method==='existing' && data.scope==='region' && data.regions.some((r:any)=>r.id===id))
+      return {safe:false,problem:'remaining-text',reason:'The newly found region contains lettering'};
     if(purpose==='inspect-cleaning' && data.mode==='candidate') {
       inspections++;
       assert.deepEqual(data.regions.map((r:any)=>r.id),[id]);
@@ -5093,4 +5158,69 @@ test('Director Localize Raw reads chapter pages in order, including regionless p
     assert.equal(jobs[0].payload.method, 'localize');
     assert.equal(jobs[0].progress.critique, 'こんにちは | Hello');
   } finally { globalThis.fetch = originalFetch; upscaler.restore(); }
+});
+
+test("already-clean artwork with dense edges is checked before repainting and completes Clean", async (t) => {
+  const { cleanDirectorPage } = await import('../src/lib/server/directorCleaning');
+  const { cleaningArtworkBounds, cleaningDetailCrop, repaintStructure, BLOTCH_RATIO } = await import('../src/lib/server/directorCleaningResidue');
+  for (const mode of ['unstamped', 'pending', 'partial-scope', 'textless', 'failed-recheck']) await t.test(mode, async () => {
+    const page = await seedChapter(`no-clean-needed-${mode}`, 60);
+    const box = [.3, .3, .3, .2];
+    const [x,y,w,h] = box;
+    sqlite.prepare('UPDATE lines SET x=?,y=?,w=?,h=?,line_type=? WHERE id=?').run(x,y,w,h,'::',page.lineId);
+    const polygon = [{x,y},{x:x+w,y},{x:x+w,y:y+h},{x,y:y+h}];
+    const region = getDoc<any>(`region:${page.lineId}`, {});
+    putDoc(page.episode.id, region.id, {...region.data, polygon, detectionKind:'free'}, region.revision);
+    // Lettering covers detailed line art; removing it reveals more edges than the
+    // smooth surrounding sky. Edge density alone cannot call that a failed clean.
+    const svg = (text: boolean) => Buffer.from(`<svg width="400" height="300"><rect width="400" height="300" fill="#aaccdd"/><path d="M130 135 L235 95 M130 145 L235 105 M130 155 L235 115" stroke="black" stroke-width="3"/>${text ? '<rect x="116" y="86" width="128" height="68" fill="white"/><text x="125" y="132" font-size="36">HEY</text>' : ''}</svg>`);
+    const rawBytes = await sharp(svg(true)).png().toBuffer();
+    const cleanBytes = await sharp(svg(false)).png().toBuffer();
+    const raw = await storeAsset(rawBytes), clean = await storeAsset(cleanBytes);
+    const detail = {id:page.lineId,box:Object.values(cleaningArtworkBounds({x,y,w,h},{width:400,height:300})) as [number,number,number,number]};
+    const structure = await repaintStructure(await cleaningDetailCrop(rawBytes, detail), await cleaningDetailCrop(cleanBytes, detail));
+    assert.ok(structure.ratio >= BLOTCH_RATIO, `Exercise the density false positive: ${structure.ratio}`);
+    if (mode === 'textless') sqlite.prepare('DELETE FROM lines WHERE episode_id=?').run(page.episode.id);
+    const doc = getDoc<any>(`page:${page.imageId}`, {});
+    putDoc(page.episode.id, doc.id, {prepared:raw,preparedAt:1,cleaned:clean,
+      pendingCleanRegions:mode==='pending'?[page.lineId]:undefined,
+      directorCleaning:mode==='pending'?{raw,artwork:clean,regions:{}}:undefined,
+      completed:{typeset:'preserve-other-completion'}}, doc.revision);
+    const runId = createJob(page.episode.id,'director',{});
+    sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,18,'{}')")
+      .run(runId,page.episode.id,user.id,JSON.stringify(selected),JSON.stringify(selected),JSON.stringify([page.imageId]));
+    const reviews:any[] = [];
+    const call = (async (purpose:string,_system:string,data:any) => {
+      assert.equal(purpose,'inspect-cleaning','Passing pixels must never reach a cleaning planner');
+      reviews.push(data);
+      return {safe:true,problem:'none',artworkDefects:[],reason:'No lettering or smears; original line art is intact'};
+    }) as any;
+    const ctx:any = {run:{id:runId,episode_id:page.episode.id,policy:'{}'},series:page.series,episode:page.episode,user,
+      signal:new AbortController().signal,authorize:async()=>{},imageOperation:async()=>{throw new Error('Already-clean artwork must not invoke image tools');}};
+    await withDirector({runId,episodeId:page.episode.id,imageId:page.imageId},()=>cleanDirectorPage(ctx,page.imageId,call,0,undefined,
+      mode==='partial-scope'?{easy:false,hard:false,sfx:true}:undefined));
+    const saved = getDoc<any>(doc.id,{}).data;
+    assert.equal(saved.cleaned,clean);
+    assert.equal(saved.pendingCleanRegions,undefined);
+    assert.equal(cleanComplete(page.episode.id,page.imageId),true);
+    assert.equal(saved.completed.typeset,'preserve-other-completion');
+    assert.ok(reviews.some(r=>r.scope==='whole-page'),'No-clean verdict must cover the whole page');
+    if(mode!=='textless')assert.ok(reviews.some(r=>r.check==='residue'),'Review current pixels independently of raw lettering');
+    if(mode==='failed-recheck') {
+      sqlite.prepare("UPDATE director_runs SET state='completed' WHERE id=?").run(runId); updateJob(runId,'completed',{});
+      // A new run has no cached passing verdict for these pixels.
+      const recheckId=createJob(page.episode.id,'director',{});
+      sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) SELECT ?,episode_id,user_id,scope,model,proofreader,'running',page_ids,created_at,updated_at,version,policy FROM director_runs WHERE id=?").run(recheckId,runId);
+      const recheckCtx={...ctx,run:{...ctx.run,id:recheckId}};
+      await assert.rejects(withDirector({runId:recheckId,episodeId:page.episode.id,imageId:page.imageId},()=>cleanDirectorPage(recheckCtx,page.imageId,
+        (async()=>{throw new Error('Inspection unavailable');}) as any,1)),/Inspection unavailable/);
+      assert.equal(cleanComplete(page.episode.id,page.imageId),false,'An unsuccessful recheck cannot retain automatic completion');
+      assert.equal(getDoc<any>(doc.id,{}).data.cleaned,clean);
+      sqlite.prepare("UPDATE director_runs SET state='failed' WHERE id=?").run(recheckId); updateJob(recheckId,'failed',{},'Inspection unavailable');
+      undoDirector({episodeId:page.episode.id,runId:recheckId});
+    }
+    sqlite.prepare("UPDATE director_runs SET state='completed' WHERE id=?").run(runId); updateJob(runId,'completed',{});
+    undoDirector({episodeId:page.episode.id,runId});
+    assert.equal(getDoc<any>(doc.id,{}).data.cleanApproved,undefined,'Automatic completion remains undoable');
+  });
 });

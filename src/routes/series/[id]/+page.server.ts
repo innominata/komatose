@@ -157,7 +157,7 @@ export const actions: Actions = {
 			action: 'created_episode',
 			payload: { title }
 		});
-		return { ok: true };
+		redirect(303, `/series/${params.id}/episodes/${id}?step=Prepare&addImages=1`);
 	},
 	renameEpisode: async ({ request, locals, params }) => {
 		const user = locals.user!;

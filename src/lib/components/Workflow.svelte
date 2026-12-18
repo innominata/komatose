@@ -12,6 +12,8 @@
   import { setPatterns } from '$lib/patternLibrary.svelte';
   import type { CensorData, CensorRect } from '$lib/censor';
   import { nextUnfinishedPage, prepareActionConfirmation, preparePageLabel, type PageUndoSummary } from "$lib/prepareActions";
+  import { replaceState } from "$app/navigation";
+  import { page as kitPage } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
   import "../../styles/editor.scss";
   import { effectiveTranslateModel, isSourceSuggestion, regionAiSettings, reviseCouncil, suggestionMatchesLine, type RegionAiSettings as RegionAiSettingsData } from "$lib/regionAi";
@@ -386,6 +388,7 @@
   let cloneEpoch = $state(0);
   let blurEpoch = $state(0);
   let restoreEpoch = $state(0);
+  let showAddImages = $state(false);
   let pendingFiles = $state<File[]>([]);
   let duplicateWarning = $state("");
   let jobsPanel = $state<"collapsed" | "shown" | "maximized">("collapsed");
@@ -3394,6 +3397,7 @@
       const found = files.length - (picked.length - zips);
       if (found) notify(`Found ${found} image${found === 1 ? "" : "s"} in ${zips === 1 ? "the archive" : `${zips} archives`}.`);
     }
+    if (files.length) showAddImages = false;
     pendingFiles = [...pendingFiles, ...files].sort((a, b) =>
       a.name.localeCompare(b.name, undefined, { numeric: true }),
     );
@@ -3407,6 +3411,7 @@
     ].join(" · ");
   }
   function cancelUpload() {
+    showAddImages = false;
     pendingFiles = [];
     insertPosition = {};
     duplicateWarning = "";
@@ -4349,6 +4354,12 @@
       inspectorOpen = !narrow;
     }
     const params = new URLSearchParams(window.location.search);
+    if (canUpload && params.get("addImages") === "1") {
+      showAddImages = true;
+      const url = new URL(window.location.href);
+      url.searchParams.delete("addImages");
+      replaceState(url, kitPage.state);
+    }
     const initialStep = params.get("step");
     const initialPage = params.get("page");
     if (initialStep && steps.includes(initialStep)) {
@@ -6004,6 +6015,7 @@
 <ActionFinder bind:open={finderOpen} bind:query={finderQuery} onpick={(action) => void goStudioAction(action)} />
 <TutorialGuide bind:open={tutorialOpen} bind:index={tutorialIndex} onshow={showTutorialStep} />
 <UploadPreviewDialog
+  {showAddImages}
   bind:files={pendingFiles}
   {busy}
   pageMode={studioState?.preferences.pageMode ?? "pages"}

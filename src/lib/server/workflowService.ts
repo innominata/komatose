@@ -7,7 +7,7 @@ import { deleteRegions, deletedRegionPages, lastDeletion } from "./regionTrash";
 import { maskInputs, currentMaskDiagnostics } from "../maskDiagnostics";
 import { sfxEnglishChoices } from "../sfx";
 import { isSourceSuggestion } from "../regionAi";
-import { automaticRegionPolygon, bubbleFitPoints } from "../regionGeometry";
+import { automaticRegionPolygon, bubbleFitPoints, needsBubbleFit } from "../regionGeometry";
 import { contrastingText } from "./textContrast";
 import { clampDetectConf, detectorSetupId, parseDetectorSetup } from "../detectorSetup";
 import { existsSync } from "node:fs";
@@ -1172,14 +1172,14 @@ export async function typesetRegions(
           throw new Error("Prepare this page first");
         // Check saved interiors too: earlier detections may span connected bubbles.
         if (!opts.savedStyle) {
-          const existing = !!region.data.polygon?.length;
+          const existing = !needsBubbleFit(line, region.data);
           const result = await operation(
             {
               cmd: "geometry",
               path: assetPath(page.data.prepared),
               method: existing ? "split" : "opencv",
               kind: region.data.detectionKind,
-              polygon: region.data.polygon,
+              polygon: existing ? region.data.polygon : undefined,
               box: [line.x, line.y, line.w, line.h],
               points: existing ? undefined : bubbleFitPoints(line),
               neighbors: geometryLines.filter((other) => other.imageId === line.imageId && other.id !== line.id).flatMap((other) => other.x != null && other.y != null && other.w != null && other.h != null ? [[other.x, other.y, other.w, other.h]] : []),

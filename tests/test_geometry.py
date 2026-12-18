@@ -13,6 +13,19 @@ spec.loader.exec_module(workflow)
 
 
 class Geometry(unittest.TestCase):
+    def test_closed_wavy_balloon_keeps_its_concave_outline(self):
+        img = np.full((400, 400, 3), 255, np.uint8)
+        angles = np.arange(16) * np.pi / 8
+        radii = np.tile([150, 116], 8)
+        points = np.column_stack((np.cos(angles), np.sin(angles)))
+        vertices = np.rint(200 + points * radii[:, None]).astype(np.int32)
+        cv2.polylines(img, [vertices], True, (0, 0, 0), 3)
+        result = workflow.geometry(img, dict(kind="bubble", box=[.35, .4, .3, .2]))
+        contour = np.array([[p["x"], p["y"]] for p in result["polygon"]], np.float32)
+        self.assertGreaterEqual(len(contour), 16)
+        self.assertLess(cv2.contourArea(contour), .88 * cv2.contourArea(cv2.convexHull(contour)))
+
+
     def test_page16_joined_bubbles_have_separate_polygons(self):
         cases = json.loads((ROOT / 'tests/fixtures/geometry/page16.json').read_text())
         for case in cases:

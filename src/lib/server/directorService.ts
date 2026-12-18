@@ -192,10 +192,26 @@ async function directPages(run: Run, series: Series, episode: Episode, user: Pub
   const page = async (imageId: string) => {
     const scope = <T>(fn: () => Promise<T>) => withDirector({runId:run.id,episodeId:episode.id,imageId}, fn);
     const active = new Set<DirectorStage>();
+    // What the page waits for: the shared cleaning lane, or a thread for its final checks.
+    // Shown beside its running stages ("typeset+queued-clean"), so a page waiting its turn
+    // does not read as stuck in the stage it last ran.
+    const queued = new Set<'clean'|'final'>();
+    // With nothing running or queued the page keeps the stage it last ran.
+    let last: DirectorStage | undefined;
+    const showStage = () => {
+      const parts = [...active, ...[...queued].map(q => `queued-${q}`)];
+      if (!parts.length && last) parts.push(last);
+      if (parts.length) sqlite.prepare('UPDATE director_pages SET stage=? WHERE episode_id=? AND image_id=?')
+        .run(parts.join('+'), episode.id, imageId);
+    };
     const onStage = (stage: DirectorStage, state: 'start'|'end') => {
       if (state === 'start') active.add(stage); else active.delete(stage);
-      if (active.size) sqlite.prepare('UPDATE director_pages SET stage=? WHERE episode_id=? AND image_id=?')
-        .run([...active].join('+'), episode.id, imageId);
+      last = stage;
+      showStage();
+    };
+    const wait = (lane: 'clean'|'final', on: boolean) => {
+      if (on) queued.add(lane); else queued.delete(lane);
+      showStage();
     };
     const added: { ids: string[]; reason: string }[] = [];
     /** Beside text work, cleaning takes only regions text work can no longer exclude. */
@@ -203,8 +219,9 @@ async function directPages(run: Run, series: Series, episode: Episode, user: Pub
       const context = { ...automationContext(run,series,episode,user,imageId,own()),
         cleaningAddedRegions: (lineIds: string[], reason: string) => { added.push({ ids: lineIds, reason }); },
         cleaningBesideText: besideText };
-      return inCleaningLane(signal, () => scope(() => inDirectorLane('clean', () =>
-        runAutomationPage(context, imageId, { stages: ['clean'], onStage }))));
+      wait('clean', true);
+      return inCleaningLane(signal, () => { wait('clean', false); return scope(() => inDirectorLane('clean', () =>
+        runAutomationPage(context, imageId, { stages: ['clean'], onStage }))); });
     };
     let cleaning: Promise<Awaited<ReturnType<typeof runAutomationPage>>> | undefined;
     await threads.acquire(signal);
@@ -243,7 +260,8 @@ async function directPages(run: Run, series: Series, episode: Episode, user: Pub
         halted ||= again.halted;
       }
       if (!halted) {
-        await threads.acquire(signal, true);
+        wait('final', true);
+        try { await threads.acquire(signal, true); } finally { wait('final', false); }
         try {
           for (const batch of added)
             await scope(() => mapRegionsAddedByCleaning(automationContext(run,series,episode,user,imageId,own()), imageId, batch.ids, batch.reason));
@@ -263,6 +281,8 @@ async function directPages(run: Run, series: Series, episode: Episode, user: Pub
       if (signal.aborted) { setPage(run,imageId,'pending','Director was paused before this page finished'); throw error; }
       setPage(run,imageId,'unresolved',error instanceof Error ? error.message : String(error));
     } finally {
+      // A paused or failed page never got its queued turn.
+      if (queued.size) { queued.clear(); showStage(); }
       working.delete(imageId);
       if (!signal.aborted) done++;
       sqlite.prepare('UPDATE director_runs SET current_index=?,updated_at=? WHERE id=?').run(done,Date.now(),run.id);
@@ -294,7 +314,7 @@ async function execute(run: Run, series: Series, episode: Episode, user: PublicU
     }));
     if(directorPolicy(JSON.parse(run.policy||'{}')).tasks.includes('proof')) await checkChapterConsistency(run,series,episode,user,control);
     const count=(sqlite.prepare("SELECT count(*) n FROM director_pages WHERE run_id=? AND state='unresolved'").get(run.id) as {n:number}).n;
-    setRun(run.id,'completed',`Director finished: ${count} page${count===1?'':'s'} need attention. Human completion is unchanged.`,ids.length);
+    setRun(run.id,'completed',`Director finished: ${count} page${count===1?'':'s'} need attention. Verified cleaning is marked done; other human completion is unchanged.`,ids.length);
   } catch (error) {
     const latest = runRow(run.id,episode.id);
     const state = control.abort.signal.aborted ? latest.state === 'stopping' ? 'cancelled' : 'paused' : 'failed';

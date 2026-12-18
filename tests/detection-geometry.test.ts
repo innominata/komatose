@@ -3,6 +3,7 @@ import test from "node:test";
 import { MIN_AUTO_REGION_PX, regionsFromDetection } from "../src/lib/server/detect";
 import {
   automaticRegionPolygon,
+  needsBubbleFit,
   regionPaintOrder,
   sameDetectedTextBox,
   regionRectangle,
@@ -121,4 +122,15 @@ test("overlapping regions paint the smallest box on top", () => {
   const order = regionPaintOrder([small, large, peer]);
   assert.deepEqual(order.map((item) => item.line.id), ["large", "small", "peer"]);
   assert.deepEqual(order.map((item) => item.index), [1, 0, 2]);
+});
+
+test("auto-fit retries bubble text boxes and retains intentional geometry", () => {
+  const line = { x: .1, y: .2, w: .3, h: .15 };
+  const bubble = { detectionKind: "bubble" as const, polygon: regionRectangle(line) };
+  assert.ok(needsBubbleFit(line, bubble));
+  assert.ok(needsBubbleFit(line, { ...bubble, geometryConfidence: 0 }));
+  assert.ok(!needsBubbleFit(line, { ...bubble, geometryApproved: true }));
+  assert.ok(!needsBubbleFit(line, { ...bubble, geometryConfidence: .85 }));
+  assert.ok(!needsBubbleFit(line, { ...bubble, detectionKind: "free" }));
+  assert.ok(!needsBubbleFit(line, { ...bubble, polygon: translatePolygon(bubble.polygon, .01, 0) }));
 });

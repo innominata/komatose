@@ -497,7 +497,9 @@ export type PageData = {
   /** Newly detected regions still needing removal from the working artwork. */
   pendingCleanRegions?: string[];
   /** Verified regional cleaning survives retries while source/artwork/geometry match. */
-  directorCleaning?: {raw:string;artwork:string;regions:Record<string,{geometry:string;method:string;bubbleToolsOnly?:boolean;
+  directorCleaning?: {raw:string;artwork:string;
+    /** Director verified all current artwork; Clean is done, but later Director checks may reverify it. */
+    verified?:boolean;regions:Record<string,{geometry:string;method:string;bubbleToolsOnly?:boolean;
     /** A balloon the editor cleaned as the last resort after LaMa, inside the lettering only: not a legacy editor clean to undo. */
     balloonEditorFallback?:boolean}>};
   /** Artwork the restore brush paints from; pinned across restore strokes after an inpaint. */

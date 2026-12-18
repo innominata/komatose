@@ -74,6 +74,8 @@ type ModelState = {
   promise?: Promise<void>;
   queue: Promise<unknown>;
   activeRuns: number;
+  /** Runs queued for this editor that have not reached the server yet; they count as use. */
+  pending?: number;
   /** Started from Admin → Models, so it holds its device until stopped by hand. */
   explicit?: boolean;
   evicted?: string[];
@@ -100,6 +102,7 @@ function modelState(id: ImageEditModelId): ModelState {
   const value = (states[id] ??= freshState());
   value.queue ??= Promise.resolve();
   value.activeRuns ??= 0;
+  value.pending ??= 0;
   value.evicted ??= [];
   return value;
 }
@@ -565,25 +568,122 @@ export function missingImageEditError(id: ImageEditModelId) {
   );
 }
 
+type EditorConflict = { id: ImageEditModelId; label: string; device: string };
+
 /**
- * Two editors may share a device only when they fit together. Otherwise a start
- * must not silently unload the other — the operator moves one to another device.
+ * Editors resident on this editor's device that do not fit beside it. Two editors share a
+ * device only when they fit together; otherwise the one not in use is unloaded first
+ * (claimDeviceForEditor).
  */
-function editorConflictFor(id: ImageEditModelId): { label: string; device: string } | undefined {
+function editorConflictsFor(id: ImageEditModelId): EditorConflict[] {
   const resolved = imageEditResolved(id);
-  if (resolved.kind !== 'gpu') return undefined;
+  if (resolved.kind !== 'gpu') return [];
+  const found: EditorConflict[] = [];
   for (const entry of IMAGE_EDIT_MODELS) {
     if (entry.id === id || sameWeights(entry.id, id)) continue;
-    const other = modelState(entry.id);
-    if (other.state !== 'running' && other.state !== 'starting') continue;
+    // One record per shared sd-server: the first sibling stands for the rest.
+    if (found.some((item) => sameWeights(item.id, entry.id))) continue;
+    if (!siblingIds(entry.id).some((other) => ['running', 'starting'].includes(modelState(other).state))) continue;
     const otherResolved = imageEditResolved(entry.id);
     if (otherResolved.kind !== 'gpu' || otherResolved.name !== resolved.name) continue;
     const totalMiB = ggmlDevices().devices.find((item) => item.name === resolved.name)?.totalMiB ?? 0;
     const combined = needMiBFor(installedImageEdit(id), id) + needMiBFor(installedImageEdit(entry.id), entry.id);
     if (totalMiB > 0 && combined > totalMiB * 0.95)
-      return { label: modelFiles(entry.id).label, device: resolved.name };
+      found.push({ id: entry.id, label: modelFiles(entry.id).label, device: resolved.name });
   }
-  return undefined;
+  return found;
+}
+
+function editorConflictFor(id: ImageEditModelId): EditorConflict | undefined {
+  return editorConflictsFor(id)[0];
+}
+
+/**
+ * An editor (or one sharing its sd-server) is in use while a run is on it or a run is queued
+ * for it. Started by hand and idle is not in use. A start or stop from Admin → Models is not
+ * waited for: it goes through the same device claim and sorts itself out there.
+ */
+export function editorInUse(states: Pick<ModelState, 'activeRuns' | 'pending'>[]): boolean {
+  return states.some((state) => state.activeRuns > 0 || (state.pending ?? 0) > 0);
+}
+
+const inUse = (id: ImageEditModelId) => editorInUse(siblingIds(id).map(modelState));
+
+/** Starts on one device run one at a time, so two editors never load onto it together. */
+const deviceClaims = new Map<string, Promise<unknown>>();
+
+async function withDeviceClaim<T>(id: ImageEditModelId, run: () => Promise<T>): Promise<T> {
+  const resolved = imageEditResolved(id);
+  if (resolved.kind !== 'gpu') return run();
+  const before = deviceClaims.get(resolved.name) ?? Promise.resolve();
+  const mine = before.catch(() => {}).then(run);
+  const tail = mine.catch(() => {});
+  deviceClaims.set(resolved.name, tail);
+  void tail.then(() => { if (deviceClaims.get(resolved.name) === tail) deviceClaims.delete(resolved.name); });
+  return mine;
+}
+
+/**
+ * Unload the editors on this editor's device that do not fit beside it, once nobody uses
+ * them. With `wait`, a cleaning run waits for the other editor's runs to finish; a start
+ * from Admin → Models fails at once instead. An editor whose server no longer answers is
+ * unloaded whatever its bookkeeping says.
+ */
+async function claimDeviceForEditor(id: ImageEditModelId, signal: AbortSignal | undefined, wait: boolean): Promise<void> {
+  let notified = false;
+  for (;;) {
+    signal?.throwIfAborted();
+    // Only editors holding the card: one still queued to start comes through this claim later.
+    const conflicts = editorConflictsFor(id).filter((conflict) =>
+      liveService(conflict.id) || siblingIds(conflict.id).some((other) => modelState(other).state === 'running'));
+    if (!conflicts.length) return;
+    let waiting: EditorConflict | undefined;
+    let unloaded = 0;
+    for (const conflict of conflicts) {
+      const resident = liveService(conflict.id);
+      const answering = resident ? await serving(resident.url, signal) : false;
+      if (answering && inUse(conflict.id)) {
+        waiting = conflict;
+        continue;
+      }
+      const ctx = directorContext();
+      if (ctx)
+        directorEvent(ctx.runId, ctx.episodeId, ctx.imageId || null, 'clean:waiting', {
+          model: conflict.id,
+          reason: `Unloading ${conflict.label} from ${conflict.device} to make room for ${modelFiles(id).label}`,
+        });
+      console.info(`[image-edit] unloading idle ${conflict.label} from ${conflict.device} for ${modelFiles(id).label}`);
+      const host = modelState(imageEditWeightHost(conflict.id));
+      clearTimeout(host.idle);
+      host.idle = undefined;
+      await stopImageEditServer(conflict.id);
+      for (const other of siblingIds(conflict.id)) {
+        const state = modelState(other);
+        if (state.state === 'running' || state.state === 'error') state.state = 'stopped';
+        state.explicit = false;
+      }
+      unloaded++;
+    }
+    // Nothing left to wait for: start() reports whatever still holds the card.
+    if (!waiting) {
+      if (unloaded) continue;
+      return;
+    }
+    if (!wait)
+      throw failure(
+        `${waiting.label} is in use on ${waiting.device} and the two editors do not fit there together. ` +
+        `Start ${modelFiles(id).label} again when its run finishes; it is then unloaded automatically.`,
+      );
+    const ctx = directorContext();
+    if (ctx && !notified) {
+      notified = true;
+      directorEvent(ctx.runId, ctx.episodeId, ctx.imageId || null, 'clean:waiting', {
+        model: waiting.id,
+        reason: `Waiting for ${waiting.label} to finish on ${waiting.device} before switching to ${modelFiles(id).label}`,
+      });
+    }
+    await delay(500, undefined, { signal });
+  }
 }
 
 async function start(abort: AbortSignal, id: ImageEditModelId): Promise<Service> {
@@ -645,10 +745,15 @@ async function start(abort: AbortSignal, id: ImageEditModelId): Promise<Service>
 async function service(abort: AbortSignal, id: ImageEditModelId): Promise<Service> {
   const state = modelState(id);
   if (state.service && (await serving(state.service.url, abort))) return state.service;
-  // The editor shares its card with a chat model. Claiming the card first is what lets the
-  // weights sit in VRAM instead of being streamed from RAM on every step.
-  if (gpuOn(id)) await releaseCardForImageEdit(id, abort);
-  return start(abort, id);
+  // The editor shares its card with a chat model or another editor. Claiming the card first is
+  // what lets the weights sit in VRAM instead of being streamed from RAM on every step.
+  if (!gpuOn(id)) return start(abort, id);
+  return withDeviceClaim(id, async () => {
+    if (state.service && (await serving(state.service.url, abort))) return state.service;
+    await claimDeviceForEditor(id, abort, true);
+    await releaseCardForImageEdit(id, abort);
+    return start(abort, id);
+  });
 }
 
 /**
@@ -809,8 +914,14 @@ export function operateImageEditServer(
     try {
       if (action !== 'start') await stopImageEditServer(id);
       if (action !== 'stop') {
-        if (gpuOn(id)) await releaseCardForImageEdit(id);
-        await start(new AbortController().signal, id);
+        const signal = new AbortController().signal;
+        if (gpuOn(id))
+          await withDeviceClaim(id, async () => {
+            await claimDeviceForEditor(id, signal, false);
+            await releaseCardForImageEdit(id);
+            await start(signal, id);
+          });
+        else await start(signal, id);
         state.state = 'running';
       } else {
         state.state = 'stopped';
@@ -853,11 +964,20 @@ export async function withImageEdit<T>(
   abort?.throwIfAborted();
   const state = modelState(id);
   const gate = modelState(imageEditWeightHost(id));
+  // Queued until the run holds the server, so another editor never unloads it in between.
+  state.pending = (state.pending ?? 0) + 1;
+  let queuedRun = true;
+  const unqueue = () => {
+    if (!queuedRun) return;
+    queuedRun = false;
+    state.pending = Math.max(0, (state.pending ?? 1) - 1);
+  };
   const queued = gate.queue.then(async () => {
     abort?.throwIfAborted();
     const signal = AbortSignal.any([...(abort ? [abort] : []), AbortSignal.timeout(30 * 60_000)]);
     const host = await service(signal, id);
     state.activeRuns++;
+    unqueue();
     try {
       const result = await run(host.url);
       state.failing = undefined;
@@ -872,6 +992,8 @@ export async function withImageEdit<T>(
       scheduleIdleStop(id);
     }
   });
+  // A run that never reached the server (cancelled, or its start failed) leaves the queue too.
+  queued.then(unqueue, unqueue);
   gate.queue = queued.catch(() => {});
   if (!abort) return queued;
   return new Promise<T>((resolve, reject) => {
@@ -895,8 +1017,10 @@ export async function probeImageEditCleaning(
   const conflict = editorConflictFor(id);
   if (conflict)
     return {
-      available: false,
-      reason: `${conflict.label} is resident on ${conflict.device} and the two editors do not fit there together — move ${label} to another device in Admin → Models, or stop ${conflict.label}`,
+      available: true,
+      reason: inUse(conflict.id)
+        ? `${conflict.label} is in use on ${conflict.device}; ${label} waits for it to finish, then unloads it`
+        : `Starting ${label} unloads ${conflict.label} from ${conflict.device}`,
     };
   const resident = liveService(id);
   if (resident && (await serving(resident.url)))

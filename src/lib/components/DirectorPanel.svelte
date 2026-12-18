@@ -127,6 +127,41 @@
     return [...SAVED_DIRECTOR_TASKS];
   }
   let tasks=$state<DirectorTask[]>(savedTasks());
+  // Pane widths the user dragged, per browser. Unset means the default layout.
+  const PANES_KEY='komatose.director.panes.v1';
+  const PANE_MIN={pages:110,list:220};
+  function savedPanes():{pages?:number;list?:number} {
+    try { const saved=JSON.parse(localStorage.getItem(PANES_KEY)||'null'); if(saved&&typeof saved==='object') return saved; }
+    catch { /* Storage may be unavailable. */ }
+    return {};
+  }
+  let panes=$state(savedPanes());
+  $effect(()=>{ try { localStorage.setItem(PANES_KEY,JSON.stringify(panes)); } catch { /* Per-browser convenience only. */ } });
+  // The page list holds its handle; the log list's handle follows it in the log grid.
+  const paneOf=(handle:HTMLElement,which:'pages'|'list')=>(which==='pages'?handle.parentElement:handle.previousElementSibling) as HTMLElement;
+  function setPane(which:'pages'|'list',handle:HTMLElement,width:number|undefined) {
+    if(width===undefined){ panes={...panes,[which]:undefined}; return; }
+    const row=paneOf(handle,which).parentElement!;
+    // Leave room for the pane(s) to the right.
+    const max=row.getBoundingClientRect().width-(which==='pages'?360:240);
+    panes={...panes,[which]:Math.round(Math.max(PANE_MIN[which],Math.min(max,width)))};
+  }
+  function dragPane(event:PointerEvent,which:'pages'|'list') {
+    const handle=event.currentTarget as HTMLElement;
+    const left=paneOf(handle,which).getBoundingClientRect().left;
+    handle.setPointerCapture(event.pointerId);
+    const move=(e:PointerEvent)=>setPane(which,handle,e.clientX-left);
+    const end=()=>{ handle.removeEventListener('pointermove',move); handle.removeEventListener('pointerup',end); handle.removeEventListener('pointercancel',end); };
+    handle.addEventListener('pointermove',move); handle.addEventListener('pointerup',end); handle.addEventListener('pointercancel',end);
+    event.preventDefault();
+  }
+  function nudgePane(event:KeyboardEvent,which:'pages'|'list') {
+    const step=event.key==='ArrowLeft'?-16:event.key==='ArrowRight'?16:0;
+    if(!step) return;
+    const handle=event.currentTarget as HTMLElement;
+    setPane(which,handle,paneOf(handle,which).getBoundingClientRect().width+step);
+    event.preventDefault();
+  }
   $effect(()=>{ try { localStorage.setItem(TASKS_KEY,JSON.stringify(tasks)); } catch { /* Per-browser convenience only. */ } });
   const presets:{label:string;tasks:DirectorTask[]}[]=[
     {label:'Saved proofreads → typeset',tasks:[...SAVED_DIRECTOR_TASKS]},
@@ -202,10 +237,17 @@
     return !list.length?'no regions':list.length===1?`region ${list[0]}`:`regions ${list.join(', ')}`;
   }
   const STAGE_NAMES:Record<string,string>={prepare:'Prepare',read:'Region geometry',classify:'Region types',translate:'Apply saved text','raw-proofread':'Reuse or request raw proofread',transcribe:'Transcription',proofread:'Proofreading','proofread-raw':'Apply raw proofread',
-    clean:'Cleaning','clean-bubbles':'Bubble cleaning','clean-hard':'Hard bubble cleaning','clean-sfx':'SFX cleaning',typeset:'Typesetting',proof:'Final proof',check:'Checks'};
+    clean:'Cleaning','clean-bubbles':'Bubble cleaning','clean-hard':'Hard bubble cleaning','clean-sfx':'SFX cleaning',typeset:'Typesetting',proof:'Final proof',check:'Checks',
+    'queued-clean':'Cleaning queued','queued-final':'Final checks queued'};
   const oneStage=(stage:string)=>STAGE_NAMES[stage]??stage.replace(/[-_]/g,' ').replace(/^./,c=>c.toUpperCase());
   // A page's text and cleaning lanes run at once: its stage reads "translate+clean".
   const stageName=(stage:unknown)=>String(stage??'Stage').split('+').map(oneStage).join(' and ');
+  // A page's status in the page list: what a working page is doing or waiting for, not just "Working".
+  const pageStatus=(item:{state:string;stage:string|null})=>item.state==='working'&&item.stage
+    ? item.stage.split('+').map(oneStage).join(' · ')
+    : `${directorStatusLabel(item.state)}${item.stage?` · ${stageName(item.stage)}`:''}`;
+  // The editor step for a page's stage; a queued lane opens the step it waits for.
+  const navStage=(stage:string|null)=>stage?.split('+').map(part=>part.replace(/^queued-/,'')).find(part=>part!=='final');
   const PURPOSES:Record<string,string>={'inspect-cleaning':'Cleaning check','inspect-existing':'Page cleaning check'};
   const purpose=(value:unknown)=>PURPOSES[String(value)]??String(value??'Model').replace(/[-_]/g,' ').replace(/^./,c=>c.toUpperCase());
   // Replace region ids inside free text with their numbers.
@@ -463,7 +505,7 @@
       if(!preflight.length) preflight=[{stage:'ready',message:'Prerequisites available. Pages will be checked individually.'}];
     } catch(e) {error=e instanceof Error?e.message:String(e);} finally {working=false;}
   }
-  function inspect(item:Page,finding?:DirectorFinding) {open=false;onnavigate?.(item.id,finding?.lineId,finding?.stage||item.stage||'check');}
+  function inspect(item:Page,finding?:DirectorFinding) {open=false;onnavigate?.(item.id,finding?.lineId,finding?.stage||navStage(item.stage)||'check');}
   /** Menus are <details>; close the others when one opens, and all of them on an outside click. */
   let panelEl=$state<HTMLElement>();
   function closeMenus(except?:Element) {
@@ -613,8 +655,11 @@
     {#if !eligible}<p class="director-error">{mode==='chapter'&&pages.length?'Tick at least one page to run the chapter Director on.':'Choose a story page first.'}</p>{/if}
     {#if preflight.length}<div class="director-preflight"><div>{#each preflight as issue}<p>{issue.stage}: {issue.message}</p>{/each}</div>
       <button type="button" aria-label="Dismiss setup check" onclick={()=>preflight=[]}><i class="bi bi-x" aria-hidden="true"></i></button></div>{/if}
-    <div class="director-body">
+    <div class="director-body" style:--pages-w={panes.pages?`${panes.pages}px`:undefined}>
       <aside aria-label="Pages">
+        <div class="director-resize" role="separator" aria-orientation="vertical" aria-label="Resize page list" tabindex="0"
+          title="Drag to resize; double-click to reset" onpointerdown={(e)=>dragPane(e,'pages')} onkeydown={(e)=>nudgePane(e,'pages')}
+          ondblclick={(e)=>setPane('pages',e.currentTarget,undefined)}></div>
         {#if mode==='chapter'}
           <div class="director-pick" role="group" aria-label="Pages to run">
             <span>{ticked.length}/{pages.length}</span>
@@ -626,14 +671,14 @@
           <div class="director-page-row">
           {#if mode==='chapter'}<input type="checkbox" checked={!unticked.includes(item.id)} disabled={working} aria-label={`Run Director on page ${item.pageNumber??'?'}`} onchange={(e)=>tick(item.id,e.currentTarget.checked)}>{/if}
           <button type="button" class="director-page state-{item.state}" class:current={item.id===logPage?.id} class:unticked={mode==='chapter'&&unticked.includes(item.id)} aria-pressed={item.id===logPage?.id} aria-label={`Page ${item.pageNumber??'?'}`}
-            title={[directorStatusLabel(item.state),item.stage?stageName(item.stage):'',tidy(item.detail||'')].filter(Boolean).join(' · ')}
+            title={[pageStatus(item),tidy(item.detail||'')].filter(Boolean).join(' · ')}
             onclick={()=>{selectedPageId=item.id;showDetail=false;}}>
             <span class="dot" aria-hidden="true"></span><span class="num">Page {item.pageNumber??'?'}</span>
-            <small>{directorStatusLabel(item.state)}{item.stage?` · ${stageName(item.stage)}`:''}</small>
+            <small>{pageStatus(item)}</small>
           </button></div>{/each}</div>
         <p class="director-footnote">Checks passed does not mark a page Done. Warnings do not block; dismiss them in Review.</p>
       </aside>
-      <div class="director-log" class:show-detail={showDetail}>
+      <div class="director-log" class:show-detail={showDetail} style:--list-w={panes.list?`${panes.list}px`:undefined}>
         <section class="director-log-list" aria-label="Director log items">
           <div class="director-log-head"><h3>Page {logPage?.pageNumber??'—'}</h3>
             <span class="director-tally">{#if toneCounts.good}<span class="tone-good"><i class="bi bi-check-circle-fill" aria-hidden="true"></i> {toneCounts.good}</span>{/if}{#if toneCounts.warn}<span class="tone-warn"><i class="bi bi-exclamation-triangle-fill" aria-hidden="true"></i> {toneCounts.warn}</span>{/if}{#if toneCounts.bad}<span class="tone-bad"><i class="bi bi-x-circle-fill" aria-hidden="true"></i> {toneCounts.bad}</span>{/if}</span>
@@ -662,6 +707,9 @@
           </div>
         </section>
         {#key selectedEvent?.id}
+        <div class="director-resize between" role="separator" aria-orientation="vertical" aria-label="Resize log list" tabindex="0"
+          title="Drag to resize; double-click to reset" onpointerdown={(e)=>dragPane(e,'list')} onkeydown={(e)=>nudgePane(e,'list')}
+          ondblclick={(e)=>setPane('list',e.currentTarget,undefined)}></div>
         <section class="director-log-content" aria-label="Director log content">
           {#if selectedEvent}
             {@const event=selectedEvent}
@@ -757,8 +805,10 @@
   .director-preflight{display:flex;gap:8px;align-items:flex-start;padding:6px 16px;font-size:.8rem;border-bottom:1px solid var(--d-line);max-height:120px;overflow:auto;background:var(--d-soft)}.director-preflight>div{flex:1}.director-preflight button{background:none;border:0;color:inherit;cursor:pointer}
 
   /* Body: pages | log list | detail */
-  .director-body{display:grid;grid-template-columns:150px minmax(0,1fr);min-height:0;flex:1}
-  .director-body aside{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--d-line)}
+  .director-body{display:grid;grid-template-columns:var(--pages-w,150px) minmax(0,1fr);min-height:0;flex:1}
+  .director-body aside{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--d-line);position:relative}
+  .director-resize{position:absolute;top:0;bottom:0;right:-4px;width:8px;cursor:col-resize;z-index:2;touch-action:none}
+  .director-resize:hover,.director-resize:focus-visible{background:var(--d-line);outline:none}
   .director-pages{overflow:auto;padding:8px;display:grid;gap:2px;align-content:start;flex:1}
   .director-page{display:grid;grid-template-columns:auto 1fr;column-gap:7px;align-items:center;text-align:left;background:transparent;color:inherit;border:1px solid transparent;border-radius:6px;padding:5px 7px;cursor:pointer}
   .director-page-row{display:flex;align-items:center;gap:4px}.director-page-row .director-page{flex:1;min-width:0}
@@ -767,11 +817,12 @@
   .director-pick span{margin-right:auto}
   .director-pick button{background:transparent;color:inherit;border:1px solid var(--d-line);border-radius:6px;padding:2px 8px;cursor:pointer;font-size:.75rem}
   .director-page:hover{background:var(--d-soft)}.director-page.current{background:var(--d-soft);border-color:var(--d-line)}
-  .director-page .num{font-weight:600}.director-page small{grid-column:2;color:var(--hud-muted,#aaa);font-size:.7rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .director-page .num{font-weight:600}.director-page small{grid-column:2;color:var(--hud-muted,#aaa);font-size:.7rem;line-height:1.25;overflow-wrap:anywhere}
   .director-page .dot{width:8px;height:8px;border-radius:50%;background:var(--d-line)}
   .director-page.state-passed .dot{background:var(--d-good)}.director-page.state-unresolved .dot{background:var(--d-bad)}.director-page.state-working .dot,.director-page.state-running .dot{background:var(--d-info)}.director-page.state-stale .dot{background:var(--d-warn)}
   .director-footnote{font-size:.68rem;color:var(--hud-muted,#aaa);padding:8px 10px;border-top:1px solid var(--d-line);line-height:1.35}
-  .director-log{display:grid;grid-template-columns:minmax(300px,42%) minmax(0,1fr);min-height:0}
+  .director-log{display:grid;grid-template-columns:var(--list-w,minmax(300px,42%)) 0 minmax(0,1fr);min-height:0}
+  .director-resize.between{position:relative;right:auto;width:8px;margin-left:-4px}
   .director-log-list,.director-log-content{overflow:auto;min-width:0;padding:10px 14px;overscroll-behavior:contain}
   .director-log-list{border-right:1px solid var(--d-line)}
   .director-log-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;position:sticky;top:-10px;background:var(--hud-bg,#1b2029);padding:4px 0;z-index:1}
@@ -813,7 +864,7 @@
   .director-coverage-legend .tone-existing{border-color:#1e9bff}.director-coverage-legend .tone-added{border-color:#ff00d4}.director-coverage-legend .tone-before{border-color:#8a8f99;border-style:dashed}
   .director-images{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.director-image-button{padding:0;border:1px solid var(--d-line);background:transparent;cursor:zoom-in;max-width:100%;border-radius:3px}.director-image-button:focus-visible{outline:2px solid var(--d-accent);outline-offset:3px}.director-images img{max-width:min(260px,100%);max-height:300px;object-fit:contain;background:white;display:block}
 
-  @media(max-width:1100px){.director-log{grid-template-columns:minmax(240px,45%) minmax(0,1fr)}.director-model{flex-basis:180px}}
+  @media(max-width:1100px){.director-log{grid-template-columns:var(--list-w,minmax(240px,45%)) 0 minmax(0,1fr)}.director-model{flex-basis:180px}}
   /* Narrow: pages become a scrolling row, and the log shows the list or one item's detail. */
   @media(max-width:760px){
     .director-panel{inset:0;border-radius:0}
@@ -824,6 +875,7 @@
     .director-bar>.director-menu{order:5}
     .director-actions{order:6;margin-left:0;width:100%}.director-actions>button.primary{flex:1}
     .director-body{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}
+    .director-resize{display:none}
     .director-body aside{border-right:0;border-bottom:1px solid var(--d-line)}
     .director-pages{display:flex;overflow-x:auto;padding:6px 10px;gap:6px}
     .director-page-row{flex:0 0 auto}.director-page{flex:0 0 auto;border-color:var(--d-line)}.director-page small{display:none}
