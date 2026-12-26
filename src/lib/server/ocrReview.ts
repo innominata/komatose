@@ -129,6 +129,46 @@ const defaultOcrHandlers: OcrSourceHandlers = {
   generic: translateOcrGenericLocal,
 };
 
+/** Share identical readings within a region, but keep repeated dialogue in separate positions. */
+export async function translateOcrPage(
+  regions: import('../ocrConsensus').OcrReading[][],
+  abort: AbortSignal,
+  opts: OcrTranslateOpts,
+  pageLabel: string,
+) {
+  abort.throwIfAborted();
+  const groups = regions.flatMap(readings => {
+    const bySource = new Map<string, typeof readings>();
+    for (const reading of readings) {
+      if (reading.error || !reading.source.trim()) continue;
+      const hit = sfxTranslateHit(reading.source);
+      if (hit) {
+        reading.translation = hit.translation;
+        continue;
+      }
+      const group = bySource.get(reading.source);
+      if (group) group.push(reading);
+      else bySource.set(reading.source, [reading]);
+    }
+    return [...bySource.values()];
+  });
+  if (!groups.length) return;
+  const boxes = await runTranslationTask({
+    ...opts,
+    engine: opts.engine ?? DEFAULT_CHAT_MODEL_ID,
+    seriesNotes: opts.seriesNotes || '',
+    prior: '',
+    pageLabel,
+    abort,
+    boxes: groups.map(([reading]) => ocrSourceBox(reading.source)),
+  });
+  abort.throwIfAborted();
+  groups.forEach((group, index) => {
+    const english = normalizeTranslation(boxes[index].translation.trim());
+    for (const reading of group) reading.translation = english;
+  });
+}
+
 /** The selected Translation model translates a recognizer's text with no image and no competing reading. */
 export async function translateOcrSource(
   source: string,

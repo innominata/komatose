@@ -203,7 +203,9 @@ export function runPageProofread(opts: { series: Series; episode: Episode; image
       }
       const images: Buffer[] = await jpegBuffers(mode === 'raw' ? [snapshot.raw] : [snapshot.raw, snapshot.typeset!], opts.imageId);
       if (localization) {
-        const regions = localizationRegions ?? (await listLines(opts.episode.id)).filter(line => line.imageId === opts.imageId);
+        const scriptIds = snapshot.script && new Set(snapshot.script.map(r => r.id));
+        const regions = localizationRegions ?? (await listLines(opts.episode.id)).filter(line =>
+          line.imageId === opts.imageId && (!scriptIds || scriptIds.has(line.id)));
         const previous = listJobs(opts.episode.id).filter(job => job.payload.imageId === opts.imageId &&
           !(job.progress?.pageGeometry as { stale?: boolean } | undefined)?.stale)
           .map(job => job.progress?.snapshot as PageProofreadSnapshot | undefined)
@@ -256,7 +258,8 @@ export function runPageProofread(opts: { series: Series; episode: Episode; image
       const result = (localization
         ? await localizeReply(opts.localizeUser!, localization.conversation.id,
             [localizePrompt(preferences(opts.episode.id, opts.series.id).lang, opts.episode.title, snapshot.pageLabel, localization.conversation.id), fontReaderText].filter(Boolean).join('\n\n'),
-            await Promise.all(images.map(async (image, i) => ({ id: await storeAsset(image), mime: i === 0 ? 'image/jpeg' : 'image/png' }))), signal)
+            await Promise.all(images.map(async (image, i) => ({ id: await storeAsset(image), mime: i === 0 ? 'image/jpeg' : 'image/png' }))), signal, opts.series,
+            (message) => updateJob(id, 'running', { message }))
         : site
         ? await runServiceProofread({
             proofreader: site,
@@ -270,12 +273,12 @@ export function runPageProofread(opts: { series: Series; episode: Episode; image
             ? rawProofreadSystem(preferences(opts.episode.id, opts.series.id).lang)
             : PAGE_PROOFREAD_SYSTEM,
             await pageProofreadApiPrompt(opts.series.id, opts.episode.id, opts.imageId, snapshot.pageLabel, mode), images, signal, PAGE_PROOFREAD_SCHEMA)
-      ) as { critique?: unknown };
+      ) as { critique?: unknown; notice?: string };
       signal.throwIfAborted();
       const critique = localization ? String(result?.critique || '') : unwrapProofreadCritique(String(result?.critique || ''));
       if (!critique) throw new WorkflowError('The proofreader returned no critique. Retry from Jobs.');
       if (site && mode === 'critique') rememberProofread(site, opts.imageId, conversation);
-      updateJob(id, 'completed', { critique, message: 'Critique saved · open it again from Jobs' });
+      updateJob(id, 'completed', { critique, message: result.notice || 'Critique saved · open it again from Jobs' });
     } catch (error) {
       updateJob(id, abort.signal.aborted ? 'cancelled' : 'failed', { message: abort.signal.aborted ? 'Cancelled' : 'Proofreading failed' },
         error instanceof Error ? error.message : String(error));
@@ -440,7 +443,8 @@ export function startPageProofreadFollowUp(opts: {
         : 'Proofreader is answering the follow-up…' });
       const result = (conversationId
         ? await localizeReply(opts.user!, conversationId, prompt || '(see attached images)',
-            followUpHashes.map(id => ({ id, mime: 'image/jpeg' })), signal)
+            followUpHashes.map(id => ({ id, mime: 'image/jpeg' })), signal, opts.series,
+            (message) => updateJob(id, 'running', { message }))
         : site
         ? await runServiceProofread({
             proofreader: site,
@@ -467,11 +471,11 @@ export function startPageProofreadFollowUp(opts: {
             signal,
             PAGE_PROOFREAD_SCHEMA,
           )
-      ) as { critique?: unknown };
+      ) as { critique?: unknown; notice?: string };
       signal.throwIfAborted();
       const critique = conversationId ? String(result?.critique || '') : unwrapProofreadCritique(String(result?.critique || ''));
       if (!critique) throw new WorkflowError('The proofreader returned no critique. Retry from Jobs.');
-      updateJob(id, 'completed', { critique, prompt, message: 'Follow-up saved · open it again from Jobs' });
+      updateJob(id, 'completed', { critique, prompt, message: result.notice || 'Follow-up saved · open it again from Jobs' });
     } catch (error) {
       updateJob(id, abort.signal.aborted ? 'cancelled' : 'failed', { message: abort.signal.aborted ? 'Cancelled' : 'Follow-up failed' },
         error instanceof Error ? error.message : String(error));

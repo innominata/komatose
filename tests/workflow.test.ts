@@ -4377,16 +4377,17 @@ for line in sys.stdin:
     }
     const system = payload.messages[0].content;
     let response;
-    if (system.startsWith("Translate the supplied")) {
-      assert.equal(payload.model, "translation-fixture");
-      calls.push("ocr-translate");
-      const transcription = JSON.parse(payload.messages[1].content).transcription;
-      return Response.json({ choices: [{ message: { content: JSON.stringify({ translation: `EN ${transcription}` }) } }] });
-    }
     if (system.startsWith("You translate")) {
       assert.equal(payload.model, "translation-fixture");
-      calls.push("translate");
       const user = payload.messages[1].content;
+      if (!calls.includes("ocr-page")) {
+        calls.push("ocr-page");
+        const readings = Array.from((user as string).matchAll(/^\[(\d+)\] \(""\) (.+)$/gm), match => match[2]);
+        assert.deepEqual(readings, ["こんにちは", "こんにちは", "こんばんは", "こんばんわ"]);
+        const items = readings.map((source, i) => ({ i, translation: "EN " + source, literal: "Hello", reasoning: "" }));
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ items }) } }] });
+      }
+      calls.push("translate");
       assert.match(user, /Alice meets Bob/);
       assert.match(user, /Previous park scene/);
       assert.match(user, /Castle courtyard at dusk/);
@@ -4410,7 +4411,8 @@ for line in sys.stdin:
     while (jobSnapshot("auto-e")?.running && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(jobSnapshot("auto-e")?.running, false);
     assert.equal(jobSnapshot("auto-e")?.error, undefined);
-    assert.deepEqual(calls, ["hayai", "paddle", "ocr-translate", "hayai", "paddle", "ocr-translate", "hayai", "paddle", "hayai", "paddle", "ocr-translate", "ocr-translate"]);
+    const transcriptionCalls = ["hayai", "paddle", "hayai", "paddle", "hayai", "paddle", "hayai", "paddle", "ocr-page"];
+    assert.deepEqual(calls, transcriptionCalls);
     const commands = (await readFile(workerLog, "utf8")).trim().split("\n");
     assert.ok(commands.includes("detect 0.4"), "detector confidence is forwarded");
     assert.equal(commands.filter(cmd => cmd === "ocr").length, 0, "legacy Paddle recognizer is not used");
@@ -4435,7 +4437,7 @@ for line in sys.stdin:
     while (jobSnapshot("auto-e")?.running && Date.now() < translateDeadline) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(jobSnapshot("auto-e")?.running, false);
     assert.equal(jobSnapshot("auto-e")?.error, undefined);
-    assert.deepEqual(calls, ["hayai", "paddle", "ocr-translate", "hayai", "paddle", "ocr-translate", "hayai", "paddle", "hayai", "paddle", "ocr-translate", "ocr-translate", "translate"]);
+    assert.deepEqual(calls, [...transcriptionCalls, "translate"]);
     const translated = await listLines("auto-e");
     assert.deepEqual(translated.map(l => l.body).sort(), ["", "EN こんにちは", "EN こんにちは"]);
     assert.ok(translated.every(l => l.status !== "approved"));

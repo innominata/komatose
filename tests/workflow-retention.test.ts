@@ -88,6 +88,8 @@ test('export-ready chapters lose history, retain editable layers and reviews, an
   await writeFile(join(otherDir, 'undo.json'), JSON.stringify([{ artwork: undoOnly }]));
   run('finished', 'finish-run', 1);
   sqlite.prepare('INSERT INTO director_assets VALUES(?,?)').run('finish-run', old);
+  sqlite.prepare("INSERT INTO director_examples(id,series_id,episode_id,image_id,line_id,type_id,fingerprint,data,updated_at) VALUES('finished-ex','s','finished','finished-p','finished-l','plain','fp',?,1)")
+    .run(JSON.stringify({ id: 'finished-ex', crop: shared }));
   job('finished', 'finish-review', 'page-proofread', { followUpOf: 'prior-review' }, { critique: 'Reference review', snapshot: { raw: reviewImage }, log: [{ response: 'Full review transcript' }] });
   job('finished', 'finish-old-job', 'clean', {}, { artifact: old });
   await maintainChapterRetention('unfinished');
@@ -102,6 +104,7 @@ test('export-ready chapters lose history, retain editable layers and reviews, an
   await maintainChapterRetention('finished');
   assert.deepEqual(await ready(), [], 'compaction must preserve export readiness stamps');
   assert.equal((sqlite.prepare("SELECT count(*) AS n FROM director_runs WHERE episode_id='finished'").get() as { n: number }).n, 0);
+  assert.equal((sqlite.prepare("SELECT count(*) AS n FROM director_examples WHERE episode_id='finished'").get() as { n: number }).n, 1, 'compaction must preserve learned series-memory examples for completed chapters');
   assert.equal((sqlite.prepare("SELECT count(*) AS n FROM workflow_revisions WHERE episode_id='finished'").get() as { n: number }).n, 0);
   assert.deepEqual(sqlite.prepare("SELECT * FROM workflow_jobs WHERE id='finish-review'").get(), savedReview);
   const current = getDoc<any>('page:finished-p', {});
@@ -137,6 +140,25 @@ test('asset collection defers while a series restore is staging its references',
   assert.equal(result.removed, 0);
   assert.ok(existsSync(assetPath(orphan)));
   await rm(staging, { recursive: true });
+});
+
+test('a glossary decision survives chapter cleanup with the other suggestions still pending', async () => {
+  const { decideGlossaryMineTerms } = await import('../src/lib/server/glossaryMine');
+  const { getSeries, getEpisode } = await import('../src/lib/server/queries');
+  const { listJobs } = await import('../src/lib/server/jobs');
+  chapter('terms');
+  job('terms', 'term-review', 'glossary-mine', {}, { terms: [
+    { source: '東京', translation: 'Tokyo', kind: 'place', state: 'pending' },
+    { source: '大阪', translation: 'Osaka', kind: 'place', state: 'pending' },
+  ] });
+  const opts = { series: (await getSeries('s'))!, episode: (await getEpisode('terms'))!,
+    user: { id: 'u', username: 'u', role: 'admin' as const }, jobId: 'term-review' };
+  await decideGlossaryMineTerms({ ...opts, decisions: [{ source: '東京', decision: 'accept' }] });
+  assert.ok(compactCompletedChapter(sqlite, 'terms'));
+  const review = listJobs('terms', 'summary').find(j => j.id === opts.jobId);
+  assert.equal(review?.progress.terms[1].state, 'pending');
+  const next = await decideGlossaryMineTerms({ ...opts, decisions: [{ source: '大阪', decision: 'reject' }] });
+  assert.deepEqual(next.terms.map(t => t.state), ['accepted', 'rejected']);
 });
 
 test('clearing job lists preserves proofreader references', () => {

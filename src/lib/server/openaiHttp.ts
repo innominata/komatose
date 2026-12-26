@@ -195,11 +195,12 @@ export function reasoningFields(
 		if (effort) out.reasoning_effort = effort;
 		return out;
 	}
+	const effective = opts.thinking === false ? 'none' : level;
 	if (isDeepSeekHost(cfg.baseUrl) || isTencentTokenHubHost(cfg.baseUrl))
-		return { thinking: { type: level === 'none' ? 'disabled' : 'enabled' } };
+		return { thinking: { type: effective === 'none' ? 'disabled' : 'enabled' } };
 	if (cfg.profile === 'llamacpp')
-		return { chat_template_kwargs: { enable_thinking: level !== 'none', reasoning_effort: isQwen4(cfg.model) ? qwen4Effort(level) : level } };
-	return { reasoning_effort: level };
+		return { chat_template_kwargs: { enable_thinking: effective !== 'none', reasoning_effort: isQwen4(cfg.model) ? qwen4Effort(effective) : effective } };
+	return { reasoning_effort: effective };
 }
 
 /** The task's own output budget, raised to the model card's minimum. */

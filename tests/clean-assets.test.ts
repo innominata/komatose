@@ -314,3 +314,15 @@ test('adding asset support preserves existing completion stamps on pages without
   assert.equal(pageStepStamp('clean',page,[],[],[]),legacy);
   assert.equal(pageStepStamp('clean',{...page,placedAssets:[]},[],[],[]),legacy);
 });
+
+test("Director skips rotated asset footprints without excluding empty corners", async () => {
+  const { intersectsAsset } = await import("../src/lib/cleanAssets");
+  const size = { width: 400, height: 800 };
+  const asset = { x: 200, y: 400, width: 200, height: 40, rotation: 45, opacity: 1 } as PlacedAsset;
+  const box = (x: number, y: number) => ({ x: x / 400, y: y / 800, w: 0.025, h: 0.0125 });
+  assert.ok(intersectsAsset(box(250, 450), size, [asset]));
+  assert.ok(!intersectsAsset(box(250, 350), size, [asset]));
+  assert.ok(!intersectsAsset(box(200, 400), size, [{ ...asset, opacity: 0 }]));
+  assert.ok(intersectsAsset(box(95, 400), size, [{ ...asset, rotation: 0 }]));
+  assert.ok(!intersectsAsset(box(90, 400), size, [{ ...asset, rotation: 0 }]));
+});

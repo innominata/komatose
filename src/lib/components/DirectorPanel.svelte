@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount, untrack, tick as afterUpdate } from 'svelte';
   import DirectorImageViewer from './DirectorImageViewer.svelte';
-  import { ALL_DIRECTOR_TASKS, SAVED_DIRECTOR_TASKS, DIRECTOR_TASKS, directorStatusLabel, type DirectorFinding, type DirectorTask } from '$lib/director';
+  import { DIRECTOR_TASK_COUNT, directorTaskCount, directorPolicy, fullDirectorTasks, ALL_DIRECTOR_TASKS, SAVED_DIRECTOR_TASKS, DIRECTOR_TASKS, directorStatusLabel, type DirectorFinding, type DirectorTask } from '$lib/director';
   let { apiBase, scope, pageId, canEdit, busy, onnavigate, onsettings, models = $bindable([]), locked = $bindable(false), open = $bindable(false) }:
     {apiBase:string;scope:'page'|'chapter';pageId:string|null;canEdit:boolean;busy:boolean;onnavigate?:(pageId:string,lineId:string|undefined,stage:string)=>void;onsettings?:()=>void;models?:{id:string;name:string;model:string}[];locked?:boolean;open?:boolean}=$props();
   type Run = {id:string;scope:string;state:string;message:string;current_index:number;pageIds:string[];
@@ -122,7 +122,7 @@
   function savedTasks():DirectorTask[] {
     try {
       const saved=JSON.parse(localStorage.getItem(TASKS_KEY)||'null');
-      if (Array.isArray(saved)) return ALL_DIRECTOR_TASKS.filter(task=>saved.includes(task));
+      if (Array.isArray(saved)) return directorPolicy({tasks:saved}).tasks;
     } catch { /* Storage may be unavailable. */ }
     return [...SAVED_DIRECTOR_TASKS];
   }
@@ -238,7 +238,7 @@
   }
   const STAGE_NAMES:Record<string,string>={prepare:'Prepare',read:'Region geometry',classify:'Region types',translate:'Apply saved text','raw-proofread':'Reuse or request raw proofread',transcribe:'Transcription',proofread:'Proofreading','proofread-raw':'Apply raw proofread',
     clean:'Cleaning','clean-bubbles':'Bubble cleaning','clean-hard':'Hard bubble cleaning','clean-sfx':'SFX cleaning',typeset:'Typesetting',proof:'Final proof',check:'Checks',
-    'queued-clean':'Cleaning queued','queued-final':'Final checks queued'};
+    'queued-proofreader':'Waiting for earlier pages','queued-clean':'Cleaning queued','queued-final':'Final checks queued'};
   const oneStage=(stage:string)=>STAGE_NAMES[stage]??stage.replace(/[-_]/g,' ').replace(/^./,c=>c.toUpperCase());
   // A page's text and cleaning lanes run at once: its stage reads "translate+clean".
   const stageName=(stage:unknown)=>String(stage??'Stage').split('+').map(oneStage).join(' and ');
@@ -285,6 +285,8 @@
     if(event.kind==='clean:deferred') return `Cleaning waits for text work on ${detail.regionIds?.length ?? 0} region${detail.regionIds?.length===1?'':'s'}`;
     if(event.kind==='stage:conflict') return `${stageName(detail.stage)} restarted: the page changed in the other lane (${tidy(detail.error)})`;
     if(event.kind==='stage:skipped') return `${stageName(detail.stage)} skipped: ${tidy(detail.reason)}`;
+    if(event.kind==='clean:request' && detail.scope==='fill-recovery') return `Discarded damaging fill. Inpainting the whole region in ${regions(detail.regionIds)} with ${detail.method}`;
+    if(event.kind==='clean:request' && detail.eligibility==='plain-balloon-trial') return `Testing a bubble fill in ${regions(detail.regionIds)} before checking the outline and artwork`;
     if(event.kind==='clean:request') return detail.scope==='touch-up' ? `${tidy(detail.reason)} in ${regions(detail.regionIds)} with LaMa` : `Cleaning ${regions(detail.regionIds)} with ${detail.method}`;
     if(event.kind==='clean:result') return detail.regionIds?.length ? `Cleaned ${regions(detail.regionIds)} (${detail.method})${detail.remainingRegionIds?.length?`, ${detail.remainingRegionIds.length} still to do`:''}` : `Cleaned artwork verified (${detail.method})`;
     if(event.kind==='clean:residue' && detail.kind==='detected') return `Clean rejected: the text detector still finds ${Math.round((detail.findings?.[0]?.share??0)*100)}% of the lettering in ${regions(detail.findings?.map((f:any)=>f.lineId))}`;
@@ -433,6 +435,36 @@
         .map(([label,value])=>({key:label,label:label.replace(/([a-z])([A-Z])/g,'$1 $2').replace(/^./,c=>c.toUpperCase()),value}));
     return [{label:'Detail',value:detail}];
   }
+  export function watchRun(id:string) {
+    locked=true;
+    selectedRun=id;
+    void refresh();
+  }
+  let pendingFinding:{imageId:string;runId:string;finding:DirectorFinding}|undefined;
+  export function openFinding(imageId:string,runId:string,finding:DirectorFinding) {
+    pendingFinding={imageId,runId,finding};
+    selectedPageId=imageId;
+    selectedRun=runId;
+    toneFilter='all';
+    open=true;
+    void refresh();
+  }
+  async function highlightFinding() {
+    const pending=pendingFinding;
+    if(!pending || pending.runId!==loadedRun || pending.imageId!==logPage?.id) return;
+    pendingFinding=undefined;
+    const f=pending.finding;
+    const event=auditEvents.findLast(e=>e.detail?.findings?.some?.((v:DirectorFinding)=>v.code===f.code && v.lineId===f.lineId))
+      ?? auditEvents.findLast(e=>e.kind==='stage:error' && e.detail?.stage===f.stage &&
+        (e.detail?.error===f.message || (f.lineId && String(e.detail?.error).includes(f.lineId))))
+      ?? auditEvents.findLast(e=>e.detail?.message===f.message || (f.lineId && e.detail?.lineId===f.lineId))
+      ?? auditEvents.findLast(e=>e.kind==='stage:error' && e.detail?.stage===f.stage)
+      ?? auditEvents.at(-1);
+    selectedEventId=event?.id??null;
+    showDetail=!!event;
+    await afterUpdate();
+    document.querySelector('.director-event.selected')?.scrollIntoView({block:'nearest'});
+  }
   function logView(value:unknown):{text:string;json:boolean} {
     const expanded=expandLogJson(value);
     return expanded && typeof expanded==='object'
@@ -471,6 +503,7 @@
       }
       if (activeRun !== selectedRun) return;
       events=all;
+      await highlightFinding();
       error='';
     } catch(e) { error=e instanceof Error?e.message:String(e); } finally {
       loading=false;
@@ -581,7 +614,7 @@
         </select>
       </label>
       <details class="director-menu" ontoggle={menuToggled}>
-        <summary class:warn={!tasks.length} title="Choose which Director tasks run">Tasks {tasks.length}/{ALL_DIRECTOR_TASKS.length} <i class="bi bi-chevron-down" aria-hidden="true"></i></summary>
+        <summary class:warn={!tasks.length} title="Choose which Director tasks run">Tasks {directorTaskCount(tasks)}/{DIRECTOR_TASK_COUNT} <i class="bi bi-chevron-down" aria-hidden="true"></i></summary>
         <div class="director-pop director-tasks" aria-label="Director tasks">
           <div class="director-presets" role="group" aria-label="Task presets">
             {#each presets as preset}<button type="button" class:active={samePreset(preset)} aria-pressed={samePreset(preset)} disabled={working||locked} onclick={()=>tasks=[...preset.tasks]}>{preset.label}</button>{/each}
@@ -590,14 +623,14 @@
             {#each DIRECTOR_TASKS as task, index}
               <li><label class="director-task" class:on={tasks.includes(task.id)} title={task.description}>
                 <input type="checkbox" checked={tasks.includes(task.id)} disabled={working||locked} onchange={(e)=>toggleTask(task.id,e.currentTarget.checked)}>
-                <span class="step">{index+1}</span>{task.label}
+                <span class="step">{directorTaskCount(ALL_DIRECTOR_TASKS.slice(0,index+1))}</span>{task.label}
                 {#if ['request-raw','proofread-followups','proof'].includes(task.id)}<small aria-hidden="true">Paid proofreader</small>{/if}
               </label></li>
             {/each}
           </ol>
-          <p class="director-hint">Applying saved text, geometry checks, classification and typesetting never request proofreading. Paid proofreader tasks are marked separately. Existing raw proofreads are reused.</p>
+          <p class="director-hint">Applying saved text, geometry checks, classification and typesetting never request proofreading. Paid proofreader tasks are marked separately. Existing raw readings are reused. Request missing raw proofreads and Localize Raw are two ways to get the same reading. Choose either one.</p>
           {#if !tasks.length}<p class="director-hint warn">Choose at least one task.</p>
-          {:else if tasks.length<ALL_DIRECTOR_TASKS.length}<p class="director-hint">Unselected tasks are skipped; a page is only marked “Checks passed” when every task runs.</p>{/if}
+          {:else if !fullDirectorTasks(tasks)}<p class="director-hint">This selection skips required checks. Pages will show “Selected tasks done” if there are no blockers.</p>{/if}
         </div>
       </details>
       <div class="director-actions">
@@ -609,7 +642,7 @@
         {:else if run && ['paused','interrupted','failed'].includes(run.state)}
           <button type="button" disabled={working||locked||!eligible} onclick={()=>void act({action:'resume',runId:run.id})}><i class="bi bi-play-fill" aria-hidden="true"></i> Resume</button>
         {/if}
-        <button type="button" class="primary" disabled={!canStart} aria-label={`Run ${mode} Director`} onclick={()=>start()}><i class="bi bi-play-fill" aria-hidden="true"></i> Run {tasks.length===ALL_DIRECTOR_TASKS.length?'':`${tasks.length} task${tasks.length===1?'':'s'} on `}{mode==='page'?'page':ticked.length===pages.length?'chapter':`${ticked.length} page${ticked.length===1?'':'s'}`}</button>
+        <button type="button" class="primary" disabled={!canStart} aria-label={`Run ${mode} Director`} onclick={()=>start()}><i class="bi bi-play-fill" aria-hidden="true"></i> Run {fullDirectorTasks(tasks)?'':`${tasks.length} task${tasks.length===1?'':'s'} on `}{mode==='page'?'page':ticked.length===pages.length?'chapter':`${ticked.length} page${ticked.length===1?'':'s'}`}</button>
         <details class="director-menu" ontoggle={menuToggled}>
           <summary aria-label="More Director actions" title="More"><i class="bi bi-three-dots" aria-hidden="true"></i></summary>
           <div class="director-pop director-more">
@@ -636,7 +669,7 @@
       {:else if run}<span class="director-run-name">{runLabel(run)}</span>
       {:else}<span class="director-run-name">No runs yet</span>{/if}
       {#if run}<span class="director-run-message state-{run.state}" title={run.message}>{run.message}</span>
-        {#if runTasks(run).length<ALL_DIRECTOR_TASKS.length}<span class="director-run-tasks" aria-label="Tasks in this run">{#each DIRECTOR_TASKS as task}<span class:on={runTasks(run).includes(task.id)}>{task.label}</span>{/each}</span>{/if}
+        {#if directorTaskCount(runTasks(run))<DIRECTOR_TASK_COUNT}<span class="director-run-tasks" aria-label="Tasks in this run">{#each DIRECTOR_TASKS as task}<span class:on={runTasks(run).includes(task.id)}>{task.label}</span>{/each}</span>{/if}
       {:else}<span class="director-run-message">{mode==='page' ? `Page ${logPage?.pageNumber??'—'} · ${directorStatusLabel(logPage?.state??'pending')}` : `Whole chapter · ${pages.filter(p=>p.state==='passed'||p.state==='stale').length} of ${pages.length} passed`}</span>{/if}
       {#if run}
         <details class="director-menu director-undo" ontoggle={menuToggled}>
@@ -676,7 +709,7 @@
             <span class="dot" aria-hidden="true"></span><span class="num">Page {item.pageNumber??'?'}</span>
             <small>{pageStatus(item)}</small>
           </button></div>{/each}</div>
-        <p class="director-footnote">Checks passed does not mark a page Done. Warnings do not block; dismiss them in Review.</p>
+        <p class="director-footnote">Checks passed does not mark a page Done. Dismiss warnings in Issues.</p>
       </aside>
       <div class="director-log" class:show-detail={showDetail} style:--list-w={panes.list?`${panes.list}px`:undefined}>
         <section class="director-log-list" aria-label="Director log items">

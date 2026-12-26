@@ -95,6 +95,8 @@ try {
     async (route) => {
       const request = route.request(),
         url = new URL(request.url());
+      if (url.searchParams.has("issues") || url.searchParams.has("issuePreview") ||
+          (request.method()==="POST" && request.postDataJSON()?.action==="dismiss-warning")) return route.continue();
       let result;
       if (request.method() === "POST") {
         const body = request.postDataJSON();
@@ -362,7 +364,7 @@ try {
   ).toBeVisible();
   await page.setViewportSize({width:390,height:844});
   // Phone: the log list fills the width; an item opens its detail, and Back returns.
-  await panel.getByRole("button",{name:"Log",exact:true}).click().catch(()=>{});
+  if (await content.isVisible()) await panel.getByRole("button",{name:"Log",exact:true}).click();
   await expect(items).toBeVisible();
   await expect(content).toBeHidden();
   await items.locator(".director-event").first().click();
@@ -426,6 +428,59 @@ try {
   assert.match(await denied.text(),/Unlock this layout/);
   const unlocked=await context.request.post(`${base}/api/episodes/fixture-episode/workflow`,{data:{action:'region',id:line.id,expectedRevision:lockedDoc.revision,data:{locked:false}}});
   assert.equal(unlocked.status(),200);
+  // Exercise the real summaries, previews and dismissals against the isolated chapter.
+  const reviewDb = new Database(join(process.env.SCAN_TEST_DATA,"scan.db"));
+  try {
+    const userId = reviewDb.prepare("SELECT id FROM users LIMIT 1").get().id;
+    reviewDb.prepare(`INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,recheck_all,message,created_at,updated_at,policy)
+      VALUES(?,'fixture-episode',?,'chapter','{"engine":"fixture","model":"fixture"}','{}','completed',?,0,'',1,1,'{"tasks":["proof"]}')`)
+      .run(runId,userId,JSON.stringify(images.map(i=>i.id)));
+    const insert=reviewDb.prepare("INSERT INTO director_pages(episode_id,image_id,state,run_id,findings,updated_at) VALUES('fixture-episode',?,'unresolved',?,?,1)");
+    insert.run(images[0].id,runId,JSON.stringify([
+      {stage:"classify",lineId:line.id,code:"region-type",severity:"blocker",message:"Check this balloon",evidence:"Cloud-shaped balloon"},
+      {stage:"check",code:"spacing",severity:"warning",message:"Check this spacing"}]));
+    insert.run(images[1].id,runId,JSON.stringify([
+      {stage:"translate",lineId:"deleted",code:"source",severity:"blocker",message:"Review missing source"}]));
+  } finally { reviewDb.close(); }
+  const issuesToggle = page.locator('[data-find="director-issues"]');
+  const workflowNav = page.getByRole("navigation",{name:"Chapter workflow"});
+  for (const width of [1500, 1280, 600, 390]) {
+    await page.setViewportSize({width,height:800});
+    const box = await issuesToggle.boundingBox(), nav = await workflowNav.boundingBox();
+    assert.ok(box.x>=0 && box.x+box.width<=width && (box.y>=nav.y+nav.height-1 || box.x>=nav.x+nav.width-1), "Issue toggle must clear stage buttons at "+width);
+  }
+  await page.setViewportSize({width:1500,height:1000});
+  await issuesToggle.click();
+  const sidebar = page.getByRole("complementary",{name:"Director issues"});
+  await expect(sidebar.getByText("Blockers 2")).toBeVisible();
+  await sidebar.getByText("Check this balloon").click();
+  await expect(sidebar.getByAltText("Original region")).toBeVisible();
+  await expect(sidebar.getByAltText("Rendered region")).toBeVisible();
+  await sidebar.getByText("Evidence").click();
+  await expect(sidebar.getByText("Cloud-shaped balloon")).toBeVisible();
+  await page.screenshot({path:"/tmp/komatose-director-issues-desktop.png"});
+  await sidebar.getByText("View log").click();
+  await expect(panel.locator(".director-event.selected")).toContainText(/thought/i);
+  await panel.getByRole("button",{name:"Close Director",exact:true}).click();
+  await sidebar.getByRole("button",{name:"Next issue"}).click();
+  await expect(sidebar.getByText(/Region no longer available/)).toBeVisible();
+  await page.setViewportSize({width:600,height:800});
+  await expect(sidebar).toBeVisible();
+  await expect(page.locator(".canvas-page").first()).toBeVisible();
+  await page.screenshot({path:"/tmp/komatose-director-issues-mobile.png"});
+  await sidebar.getByText("Warnings 1").click();
+  await sidebar.getByText("Check this spacing").click();
+  await sidebar.getByText("Dismiss warning").click();
+  await expect(sidebar.getByText("Warnings 0")).toBeVisible();
+  await expect(sidebar.getByText("Blockers 2")).toBeVisible();
+  await sidebar.getByText("Blockers 2").click();
+  await sidebar.getByText("Check this balloon").click();
+  let confirmation="";
+  page.once("dialog", async d=>{confirmation=d.message();await d.accept();});
+  await sidebar.getByText("Retry page").click();
+  await expect.poll(()=>calls.filter(c=>c.action==="retry-issue").length).toBe(1);
+  assert.match(confirmation,/Potentially paid tasks/);
+  assert.equal(calls.find(c=>c.action==="retry-issue").imageId,images[0].id);
   assert.deepEqual(errors, []);
   console.log("Director browser acceptance passed");
 } finally {

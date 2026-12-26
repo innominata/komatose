@@ -2,12 +2,16 @@
   import type { GlossaryTerm } from '$lib/types';
   let {
     tool,
+    regionKinds = [],
+    brushType = '',
+    brushColor,
+    onbrushtype,
     characters = [],
     characterId = '',
     busy = false,
     oncharacter,
     onmanagecharacters,
-    onstopcharacter,
+    onstopassign,
     onstopdelete,
     radius = $bindable(24),
     feather = $bindable(100),
@@ -27,12 +31,16 @@
     onnudge,
   }: {
     tool: string;
+    regionKinds?: import('$lib/regionCatalog').RegionKind[];
+    brushType?: string;
+    brushColor?: string;
+    onbrushtype?: (id: string) => void;
     characters?: GlossaryTerm[];
     characterId?: string;
     busy?: boolean;
     oncharacter?: (id: string) => void;
     onmanagecharacters?: () => void;
-    onstopcharacter?: () => void;
+    onstopassign?: () => void;
     onstopdelete?: () => void;
     radius?: number;
     feather?: number;
@@ -54,6 +62,7 @@
   } = $props();
 
   const TOOL_INFO: Record<string, { icon: string; label: string; hint: string }> = {
+    'type-brush': { icon: 'bi-brush', label: 'Region type brush', hint: 'Choose a type, then click regions to apply it. Esc stops.' },
     'assign-character': { icon: 'bi-person-badge', label: 'Assign character', hint: 'Choose a character, then click dialogue or thought regions. Esc stops.' },
     'delete-region': { icon: 'bi-x-square', label: 'Delete region', hint: 'Click a region to delete it. Ctrl+Z or Undo brings it back. Esc stops.' },
     crop: { icon: "bi-crop", label: "Crop", hint: "Drag the crop box, then Apply." },
@@ -93,6 +102,7 @@
       tool === "censor" ||
       tool === "reorder" ||
       tool === "style-brush" ||
+      tool === 'type-brush' ||
       tool === 'assign-character' ||
       tool === 'delete-region' ||
       showNudge,
@@ -105,13 +115,23 @@
       <i class={`bi ${info.icon}`} aria-hidden="true"></i><strong>{info.label}</strong><span class="hint">{info.hint}</span>
     {/if}
     <span class="spacer"></span>
+    {#if tool === 'type-brush'}
+      <label><span class="type-color" style:background={brushColor}></span>Type
+        <select aria-label="Region type to paint" value={brushType} disabled={busy}
+          onchange={e => onbrushtype?.(e.currentTarget.value)}
+          onkeydown={e => { if (e.key === 'Escape') onstopassign?.(); }}>
+          {#each regionKinds as kind (kind.id)}<option value={kind.id}>{kind.label}</option>{/each}
+        </select>
+      </label>
+      <button type="button" onclick={onstopassign}>Done painting</button>
+    {/if}
     {#if tool === 'assign-character'}
       <label>Speaker<select value={characterId} disabled={busy} onchange={e => oncharacter?.(e.currentTarget.value)} aria-label="Character to assign">
         <option value="">Unknown / clear speaker</option>
         {#each characters as character (character.id)}<option value={character.id}>{character.translation}{character.source ? ` (${character.source})` : ''}</option>{/each}
       </select></label>
       <button type="button" onclick={onmanagecharacters}>Manage characters</button>
-      <button type="button" onclick={onstopcharacter}>Done assigning</button>
+      <button type="button" onclick={onstopassign}>Done assigning</button>
     {/if}
     {#if tool === 'delete-region'}
       <button type="button" onclick={onstopdelete}>Done deleting</button>
@@ -203,6 +223,7 @@
     font: 12px Inter, system-ui, sans-serif;
     color: var(--hud-text);
   }
+  .type-color { width: 12px; height: 12px; border-radius: 3px; }
   .tool-options > .bi { color: var(--hud-teal-ink); }
   .tool-options strong { white-space: nowrap; font-weight: 600; }
   .hint { color: var(--hud-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 1 80px; }

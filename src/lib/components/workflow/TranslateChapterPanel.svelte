@@ -331,10 +331,6 @@
         After this chapter is reviewed, extract names, places, and catchphrases
         for later chapters. Accepted terms join the series list.
       </p>
-      {#if section === 'glossary'}
-        <h3>Characters &amp; terms</h3>
-        <GlossaryEditor terms={seriesTerms} disabled={!canEdit || busy} onchange={onseriesglossary} />
-      {/if}
       <div class="control-row">
         <label
           >Extract engine<select
@@ -380,7 +376,7 @@
       {/if}
       {#if glossaryMine}
         <p>{glossaryMine.message || (glossaryMine.state === "running" ? "Extracting series terms…" : "")}</p>
-        {#each pendingMine as term}
+        {#each pendingMine as term (term.source)}
           <div class="mine-card">
             <strong>{term.source} → {term.translation}</strong>
             <span>{term.kind}{term.reason ? ` · ${term.reason}` : ""}</span>
@@ -390,6 +386,10 @@
             </div>
           </div>
         {/each}
+      {/if}
+      {#if section === 'glossary'}
+        <h3>Characters &amp; terms</h3>
+        <GlossaryEditor terms={seriesTerms} disabled={!canEdit || busy} onchange={onseriesglossary} />
       {/if}
     </div>
     </div>

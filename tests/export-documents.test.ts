@@ -218,3 +218,22 @@ test('typeset script exports all completed chapters in order and excludes stale 
   assert.match(stale.document.text, /Chapter 3 Page 1/);
   assert.equal((await POST(event({ file: 'typeset-script.txt' }, null))).status, 401);
 });
+
+test('series glossary exports saved characters and terms without selecting chapters', async () => {
+  const terms = [
+    { source: '민지', translation: 'Minji', kind: 'character', id: 'minji', aliases: ['Min'], notes: 'First\nsecond', edited: true },
+    { source: '서울', translation: 'Seoul' },
+  ];
+  sqlite.prepare("UPDATE series SET glossary=? WHERE id='s'").run(JSON.stringify(terms));
+  const listing = await (await GET(event())).json();
+  for (const file of ['glossary.tsv', 'glossary.json']) {
+    assert.ok(listing.files.some((item: any) => item.id === file));
+    assert.equal((await POST(event({ file }, null))).status, 401);
+    const { document } = await (await POST(event({ file }))).json();
+    assert.equal(document.filename, file);
+    if (file === 'glossary.tsv') assert.deepEqual(document.text.split('\n'), [
+      'Source\tTranslation\tKind\tAliases\tNotes', '민지\tMinji\tcharacter\tMin\tFirst second', '서울\tSeoul\tterm\t\t',
+    ]);
+    else assert.deepEqual(JSON.parse(document.text), (await getSeries('s'))!.glossary);
+  }
+});

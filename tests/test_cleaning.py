@@ -868,4 +868,19 @@ class Cleaning(unittest.TestCase):
         self.assertTrue(np.array_equal(out[40:50,40:50],img[40:50,60:70]));self.assertTrue(np.array_equal(out[mask==0],img[mask==0]))
         with self.assertRaises(ValueError):workflow.clean(img,mask,{'method':'clone','offset':[0,0]})
 
+    def test_lama_smooth_size_avoids_large_prime_factors(self):
+        import worker
+        # 746 padded by 8 would be 752 = 16*47 (Bluestein OOM on rocFFT); smooth size must be 768.
+        self.assertEqual(worker._smooth_size(746, 16), 768)
+        self.assertEqual(worker._smooth_size(1024, 16), 1024)
+        for n in (100, 333, 513, 746, 899, 1000):
+            s = worker._smooth_size(n, 16)
+            self.assertGreaterEqual(s, n)
+            self.assertEqual(s % 16, 0)
+            t = s
+            for p in (2, 3, 5):
+                while t % p == 0:
+                    t //= p
+            self.assertEqual(t, 1, f'{s} should be 2/3/5-smooth')
+
 if __name__=='__main__':unittest.main()

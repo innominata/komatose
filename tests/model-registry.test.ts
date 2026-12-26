@@ -1283,6 +1283,8 @@ test('model card reasoning level and output budget are saved and sent', async ()
 		{ chat_template_kwargs: { enable_thinking: false, reasoning_effort: 'none' } });
 	assert.deepEqual(reasoningFields({ ...local, generation: { reasoning: 'medium' } }, image),
 		{ chat_template_kwargs: { enable_thinking: true, reasoning_effort: 'medium' } });
+	assert.deepEqual(reasoningFields({ ...local, generation: { reasoning: 'low' } }, { ...image, thinking: false }),
+		{ chat_template_kwargs: { enable_thinking: false, reasoning_effort: 'none' } }, 'explicit thinking:false disables card reasoning');
 	assert.deepEqual(reasoningFields({ baseUrl: 'https://api.openai.com/v1', model: 'gpt', profile: 'openai' }, image), {});
 	// Qwen4's template rejects none and medium (HTTP 500); only xhigh, high, low and off are valid.
 	const q4 = { ...local, model: 'qwen4-35b-a3b-q4', requestPreset: 'qwen-thinking' as const };

@@ -6,6 +6,7 @@
 
   const ALL: Record<string, ToolDef> = {
     'assign-character': { id: 'assign-character', icon: 'bi-person-badge', title: 'Assign character', group: '' },
+    'type-brush': { id: 'type-brush', icon: 'bi-brush', title: 'Region type brush', group: '' },
     'delete-region': { id: 'delete-region', icon: 'bi-x-square', title: 'Delete regions by clicking them', group: '' },
     select: { id: "select", icon: "bi-cursor", title: "Select (V)", group: "" },
     region: { id: "region", icon: "bi-bounding-box", title: "Draw region (R)", group: "" },
@@ -67,7 +68,7 @@
         ? [ALL.select, ...(canUpload ? [ALL["add-break"], ALL.crop] : []), zoom]
         : [ALL.select, ...(canUpload ? [ALL.crop, ALL.split, ALL.boundary] : []), zoom];
     if (step === "Translate" || step === "Review")
-      return canEdit ? [ALL.select, ALL.region, ALL["read-area"], ALL.reorder, ...(step === 'Review' ? [ALL['assign-character'], ALL['delete-region']] : []), ALL.censor, zoom] : [ALL.select, zoom];
+      return canEdit ? [ALL.select, ALL.region, ALL["read-area"], ALL.reorder, ...(step === 'Review' ? [ALL['assign-character'], ALL['type-brush'], ALL['delete-region']] : []), ALL.censor, zoom] : [ALL.select, ...(step === 'Review' && canClean ? [ALL['type-brush']] : []), zoom];
     if (step === "Clean")
       return canClean
         ? [
@@ -131,7 +132,7 @@
             title={item.title}
             aria-label={item.title}
             aria-pressed={item.run ? undefined : tool === item.id}
-            data-find={item.id === "crop" ? "tool-crop" : item.id === "split" ? "tool-split" : item.id === "add-break" ? "tool-add-break" : item.id === "rect-fill" ? "tool-rect-fill" : item.id === "region" ? "tool-region" : item.id === "read-area" ? "tool-read-area" : item.id === "reorder" ? "tool-reorder" : item.id === "style-brush" ? "tool-style-brush" : item.id === "rectangle" ? "tool-rectangle" : item.id === "sample-pattern" ? "tool-sample-pattern" : item.id === "censor" ? "tool-censor" : item.run ? `rail-${item.id}` : ""}
+            data-find={item.id === "crop" ? "tool-crop" : item.id === "split" ? "tool-split" : item.id === "add-break" ? "tool-add-break" : item.id === "rect-fill" ? "tool-rect-fill" : item.id === "region" ? "tool-region" : item.id === "read-area" ? "tool-read-area" : item.id === "reorder" ? "tool-reorder" : item.id === "type-brush" ? "tool-type-brush" : item.id === "style-brush" ? "tool-style-brush" : item.id === "rectangle" ? "tool-rectangle" : item.id === "sample-pattern" ? "tool-sample-pattern" : item.id === "censor" ? "tool-censor" : item.run ? `rail-${item.id}` : ""}
             disabled={item.off || (["polygon", "rectangle", "oval"].includes(item.id) && !canClean) ||
               (item.id === "style-brush" && tool !== item.id && !canCopyStyle)}
             onclick={() => item.run ? item.run() : onselect(item.id as PaletteId)}

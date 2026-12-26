@@ -217,6 +217,24 @@
   ];
   let scope = $state<"page" | "chapter">("page");
   let directorOpen = $state(false);
+  let directorPanel: ReturnType<typeof DirectorPanel>;
+  let directorIssuesOpen = $state(false);
+  let issueCounts = $state({blockers:0, warnings:0});
+  async function locateDirectorIssue(id:string, finding:import('$lib/director').DirectorFinding) {
+    if (!studioState?.images.some(img=>img.id===id)) throw new Error("Page no longer available");
+    if (!await saves.flushAll()) throw new Error("Resolve unsaved edits before switching pages.");
+    const target = studioState.lines.find(l=>l.imageId===id && l.id===finding.lineId);
+    const stage = finding.stage;
+    const next = stage==="prepare" ? "Prepare" : stage==="clean" || /clean|residue|mask/.test(finding.code) ? "Clean" :
+      stage==="classify" || stage==="typeset" || /overflow|placement|outside|misplaced|duplicate|glyph|font|layout/.test(finding.code) ? "Typeset" : "Review";
+    if (pageId!==id || scope!=="page") choosePage(id);
+    if (next==="Prepare") prepView="page";
+    await switchStep(next);
+    if (target) {
+      if (regionVisibility==="off") regionVisibility="shown";
+      selectLine(target.id);
+    } else lineId="";
+  }
   let prepView = $state<"grid" | "page">("grid");
   let settingsSection = $state<string | null>(null);
   let directorModels = $state<{id:string;name:string;model:string}[]>([]);
@@ -2028,6 +2046,16 @@
   }
   const canChangeType = $derived(canEdit || canClean);
   const regionKinds = $derived(activeRegionKinds(studioState?.seriesDefaults.data.regionKinds));
+  let brushTypeId = $state("");
+  const brushKind = $derived(regionKinds.find(kind => kind.id === brushTypeId) ?? regionKinds[0]);
+
+  function paintRegionType(id: string) {
+    if (step !== "Review" || tool !== "type-brush" || !canChangeType || busy || !brushKind) return;
+    const line = studioState?.lines.find(row => row.id === id);
+    if (!line) return;
+    selectLine(id, "page");
+    void setLineType(line, brushKind.id);
+  }
   /** Series types plus ids saved regions still use, so removed types stay colorable. */
   const colorKinds = $derived(
     regionKindUsage(
@@ -4202,8 +4230,10 @@
       notify(characters.length ? 'Choose a character, then click regions to assign their speaker.' : 'Add a character in the series glossary, then assign their dialogue.');
       return;
     }
-    if (id === 'delete-region') {
-      if (step !== 'Review' || !canEdit || busy) return;
+    if (id === 'delete-region' || id === 'type-brush') {
+      if (step !== 'Review' || busy || (id === 'type-brush' ? !canChangeType : !canEdit)) return;
+      if (id === 'type-brush' && !regionKinds.some(kind => kind.id === brushTypeId))
+        brushTypeId = selected?.lineType ?? regionKinds[0]?.id ?? '';
       cancelPolygon();
       drawing = null;
       styleBrush = null;
@@ -4908,7 +4938,15 @@
     ontutorial={openTutorial}
     onproofreaderchat={canLocalize ? () => void openLocalizeChat() : undefined}
   >
-    <DirectorPanel {apiBase} {scope} pageId={page?.id??null} canEdit={canUpload} {busy} bind:open={directorOpen} bind:models={directorModels} bind:locked={directorLocked} onsettings={()=>settingsSection="director"}
+    {#if canEdit}
+      <button type="button" class="ed-btn issues-toggle" class:active={directorIssuesOpen} data-find="director-issues"
+        aria-expanded={directorIssuesOpen} aria-label={`Director issues, ${issueCounts.blockers} blockers, ${issueCounts.warnings} warnings`}
+        title="Director issues" onclick={()=>directorIssuesOpen=!directorIssuesOpen}>
+        <i class="bi bi-list-check"></i><span class="txt">Issues</span>
+        <span class="block-count">{issueCounts.blockers}</span><span class="warn-count">{issueCounts.warnings}</span>
+      </button>
+    {/if}
+    <DirectorPanel bind:this={directorPanel} {apiBase} {scope} pageId={page?.id??null} canEdit={canUpload} {busy} bind:open={directorOpen} bind:models={directorModels} bind:locked={directorLocked} onsettings={()=>settingsSection="director"}
       onnavigate={(id,region,stage)=>{choosePage(id);void switchStep(stage==='clean'?'Clean':stage==='classify'||stage==='typeset'?'Typeset':stage==='prepare'?'Prepare':'Review');if(region)selectLine(region);}} />
     {#if pageMode === "strip"}
       <!-- Long strips edit every break on the chapter strip, so this opens it at the current page. -->
@@ -4976,7 +5014,15 @@
     </div>
   {/if}
   {#if !studioState}<p class="empty">Loading chapter…</p>{:else}
-    <div class="studio-body">
+    <div class="studio-body" class:reviewing-issues={directorIssuesOpen}>
+      {#if canEdit}
+        <DirectorWarnings {apiBase} bind:open={directorIssuesOpen} bind:counts={issueCounts}
+          locked={directorLocked} refreshKey={directorOpen} busy={busy||aiRunning} canRetry={canUpload}
+          lines={studioState.lines} revision={(id,region)=>[studioState?.regions[region]?.revision,studioState?.pages[id]?.revision,studioState?.censors?.[id]?.revision].join("-")}
+          navigate={locateDirectorIssue} viewLog={(id,run,f)=>directorPanel.openFinding(id,run,f)}
+          beforeRetry={()=>saves.flushAll()} started={(id)=>directorPanel.watchRun(id)} />
+      {/if}
+      {#if !directorIssuesOpen}
       <PagesSidebar
         open={pagesOpen}
         width={pagesWidth}
@@ -4995,6 +5041,7 @@
         onshow={() => { pagesOpen = true; persistLayout(); }}
         onresize={(e) => startResize(e, "pages")}
       />
+      {/if}
       <div class="ed-main">
         <StageBar
           {step}
@@ -5046,7 +5093,6 @@
               <button type="button" class="ed-btn" data-find="proofread-english" aria-label="Proofread edited English" disabled={busy || aiRunning || reviewImageBusy || !canEdit || !proofreadGate.ok || (proofreadOperation === "pageImageProofread" && !page)} title={proofreadTitle} onclick={() => runAI("proofread")}><i class="bi bi-spellcheck" aria-hidden="true"></i> Proofread English</button>
             {/if}
             <button type="button" class="ed-btn" data-find="accept-all" disabled={!canEdit || busy} onclick={async () => { const result = await act({ action: "approve-all-translations" }); if (result) notify(`Accepted ${result.approved} translation${result.approved === 1 ? "" : "s"}.`); }}><i class="bi bi-check2-all" aria-hidden="true"></i> Accept all translations</button>
-            <DirectorWarnings {apiBase} pageId={page?.id ?? null} {canEdit} refreshKey={directorLocked} onregion={(id) => selectLine(id)} />
           {:else if step === "Clean"}
             {@const maskDone = !!pageDoc?.data.maskApproved}
             {@const cleaned = !!pageDoc?.data.cleaned}
@@ -5251,10 +5297,14 @@
             tool={paletteTool}
             {characters}
             {busy}
+            {regionKinds}
+            brushType={brushKind?.id}
+            brushColor={brushKind && colorFor(brushKind.id)}
+            onbrushtype={id => (brushTypeId = id)}
             characterId={assignmentCharacterId ?? ''}
             oncharacter={id => (assignmentCharacterId = id)}
             onmanagecharacters={() => { inspectorOpen = true; inspectorTab = 'glossary'; }}
-            onstopcharacter={() => choosePalette('select')}
+            onstopassign={() => choosePalette('select')}
             onstopdelete={() => choosePalette('select')}
             bind:radius
             bind:feather
@@ -5405,6 +5455,7 @@
                 const speaker = studioState?.regions[id]?.data.speaker;
                 return speaker ? characterLabel(resolveCharacter(speaker, seriesTerms)) : '';
               }}
+              ontypebrush={paintRegionType}
               onassigncharacter={id => void assignSpeaker(id, assignmentCharacterId || null)}
               ondeleteregion={clickDeleteRegion}
               {reorderFromId}
@@ -5998,7 +6049,6 @@
             decisions: [{ source, decision }],
           });
           if (result?.glossary) seriesTerms = result.glossary;
-          await refresh();
         } catch (e) {
           error = String(e);
         }
@@ -6496,6 +6546,21 @@
   }
   .warning {
     color: #ffc283;
+  }
+  .issues-toggle .block-count,.issues-toggle .warn-count { font-size:11px;font-weight:700;min-width:16px;text-align:center;border-radius:5px;padding:1px 3px }
+  .block-count { background:#e07c73;color:#241310 }
+  .warn-count { background:#e2b760;color:#211909 }
+  @media(max-width:960px) {
+    .studio-body.reviewing-issues {
+      --issues-height: clamp(158px,34vh,310px);
+      display:grid;
+      grid-template-columns:minmax(0,1fr) auto;
+      grid-template-rows:var(--issues-height) minmax(0,1fr);
+    }
+    .reviewing-issues > .splitter { display:none }
+    .reviewing-issues .bilingual { max-width:42vw }
+    .reviewing-issues .edge-tab.right { grid-row:2 }
+    .reviewing-issues .ed-main { width:100%;min-height:0 }
   }
   .studio-body {
     flex: 1;
@@ -7212,6 +7277,7 @@
       width: min(92vw, 400px) !important;
       box-shadow: -8px 0 24px rgba(0, 0, 0, 0.35);
     }
+    .reviewing-issues .bilingual { top:var(--issues-height);max-width:min(74vw,400px) }
     .studio-body > .splitter {
       display: none;
     }

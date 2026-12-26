@@ -192,6 +192,7 @@ function meterWidth(count: string | undefined) {
     display: flex;
     gap: 2px;
     margin: 0 auto;
+    flex: none;
     min-width: 0;
   }
   .step {
@@ -298,17 +299,42 @@ function meterWidth(count: string | undefined) {
   .studio-top :global(.ed-btn:hover:not(:disabled)) { background: var(--hud-hover); border-color: var(--hud-line); }
   .studio-top :global(.ed-btn:disabled) { opacity: 0.4; }
   .studio-top :global(.ed-btn[data-find="palette"]) { color: var(--hud-muted); }
-  @media (max-width: 1500px) {
+  @media (max-width: 1730px) {
     .studio-top :global(.ed-btn .txt) { display: none; }
     .studio-crumb { flex-basis: 180px; }
   }
-  @media (max-width: 1400px) {
+  @media (max-width: 1530px) {
     .save-studioState { display: none; }
     .step { min-width: 0; padding: 5px 8px; }
     .step .meter { display: none; }
     .step .meter + small { margin-left: 0; }
   }
-  @media (max-width: 1100px) {
+  @media (max-width: 1350px) {
     .studio-crumb { display: none; }
+  }
+  @media (max-width: 1300px) {
+    .studio-top { gap:6px; padding:0 6px }
+    .studio-top :global(.ed-btn) { padding:5px;gap:4px }
+    .top-right { gap:3px }
+    .step { padding-inline:5px }
+    .studio-top :global(kbd) { display:none }
+  }
+  @media (max-width: 1160px) {
+    .studio-top { display:grid;grid-template-columns:auto minmax(0,1fr);height:auto;flex:none;gap:2px 8px;padding-block:3px }
+    .top-right { grid-column:1/-1;justify-content:center }
+    .studio-stepper { max-width:100%;overflow-x:auto;scrollbar-width:thin }
+    .step { flex:none }
+  }
+  @media (max-width: 760px) {
+    .step .num,.step small { display:none }
+    .step { display:block;padding:6px 5px }
+    .step .lbl { font-size:12px }
+    .studio-top :global(.ed-btn) { padding:5px 4px }
+  }
+  @media (max-width: 510px) {
+    .issue-pair button,.studio-top :global([data-find="director"]) { font-size:0;gap:0 }
+    .issue-pair b,.issue-pair i,.studio-top :global([data-find="director"] i) { font-size:13px }
+    .issue-pair b { margin-left:3px }
+    .top-right { justify-content:space-between;gap:1px }
   }
 </style>

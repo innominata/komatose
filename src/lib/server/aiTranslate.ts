@@ -1,3 +1,4 @@
+import { intersectsAsset } from "../cleanAssets";
 import { rowHasOperation, isTranslationSpecialist } from '../modelRegistry';
 import { pageEditLocks } from './pageEditLock';
 import { deciderPageStamp } from '../decider';
@@ -15,7 +16,7 @@ import {
   writeFillMissingEnglish,
   writeFillMissingSuggestionTranslation,
 } from "./fillMissing";
-import { ocrTranslatorLabel, translateOcrSource } from "./ocrReview";
+import { ocrTranslatorLabel, translateOcrPage, translateOcrSource } from "./ocrReview";
 import { assertTranslationModelReady } from "./translationRuntime";
 import { aiParallelRequests, mapLimit } from "./aiParallel";
 import { imageMessage, localChat, localTranscription, withLocalReview } from "./localReview";
@@ -288,6 +289,7 @@ async function bindOcrTranslator(
   };
   return {
     label: ocrTranslatorLabel(selected.engine, selected.model),
+    options: opts,
     translate: (source: string, abort: AbortSignal, sourceLang?: OcrLang) =>
       translateOcrSource(source, abort, { ...opts, lang: sourceLang ?? lang }),
   };
@@ -994,7 +996,7 @@ function releaseAiJob(job: Job) {
 
 async function runTranscribeJob(
   job: Job,
-  opts: { series: Series; episode: Episode },
+  opts: { series: Series; episode: Episode; excludeAssets?: boolean; skipTranslation?: boolean },
 ) {
   try {
     job.message = "Preparing pages…";
@@ -1031,10 +1033,17 @@ async function runTranscribeJob(
     let sortOrder = existingLines.reduce((max, line) => Math.max(max, line.sortOrder), -1) + 1;
     let pagesDone = 0;
     let scanned = 0;
+    let missingEnglish = 0;
     let disagreements = 0;
     const ocrIds = transcriptionIdsFor(opts.series.id, opts.episode.id);
     const ocrNames = ocrIds.map((id) => liveAssistantName(id)).join(" + ") || "transcription";
-    const ocr = await bindOcrTranslator(opts.series.id, opts.episode.id, chapterTranslator(opts.series.id, opts.episode.id), job.lang);
+    const ocr = opts.skipTranslation
+      ? { label: "", translate: async () => "", options: undefined }
+      : await bindOcrTranslator(opts.series.id, opts.episode.id, chapterTranslator(opts.series.id, opts.episode.id), job.lang);
+
+    const pageTranslator = ocr.options && !isTranslationSpecialist(
+      resolveLiveAssistant(ocr.options.engine, ocr.options.model).row,
+    ) ? ocr.options : undefined;
 
     // With Parallel AI requests above 1, the next page is detected and masked while this
     // page's regions are read and translated; pages are still saved in order.
@@ -1055,8 +1064,9 @@ async function runTranscribeJob(
         let pageMask: Buffer | undefined;
         let maskModel = maskModelName();
         let detection: Parameters<typeof recordDetectionRun>[0] | undefined;
+        const assets = opts.excludeAssets ? getDoc<PageData>(`page:${img.id}`, {}).data.placedAssets : undefined;
         const regions = orderRegions(
-          await detectRegions(
+          (await detectRegions(
             { path, bytes: raw, width, height },
             {
               setup: job.detection?.setup,
@@ -1079,7 +1089,7 @@ async function runTranscribeJob(
                 maskModel = info.backend ? `${name} · ${info.backend}` : name;
               },
             },
-          ),
+          )).filter(r => !intersectsAsset(r.place, { width, height }, assets)),
           (r) => r.place,
           preferences(job.episodeId, opts.series.id).direction,
         );
@@ -1173,6 +1183,7 @@ async function runTranscribeJob(
               { decider: transcriptionDeciderFor(opts.series.id, job.episodeId), prefer: preferredTranscriptionFor(opts.series.id, job.episodeId),
                 silhouette: mask ? () => bubbleSilhouette(mask!, region.ocr) : undefined,
                 sfx: region.kind === "free" || Boolean(region.provenance?.backend?.startsWith("coo")),
+                skipTranslation: opts.skipTranslation || !!pageTranslator,
                 onDecide: (id) => reportStep(job, { step: "Deciding transcription", engine: id, model: liveAssistantName(id) }),
                 onTranslate: () => reportStep(job, {
                 step: "Translating transcription",
@@ -1206,6 +1217,17 @@ async function runTranscribeJob(
         };
         const kept = reads.filter((item, index) => !drop.has(String(index)) &&
           (!maskOnly(item) || readsAsLettering([item.consensus.source, ...sources[index]], job.lang, includeEnglish)));
+        if (pageTranslator && kept.length) {
+          reportStep(job, { step: "Translating page", model: ocr.label, engine: "translate" });
+          const readings = kept.map(item => item.consensus.readings);
+          try {
+            await translateOcrPage(readings, job.abort.signal, pageTranslator, `${opts.episode.title} · page ${i + 1}/${imgs.length}`);
+          } catch (error) {
+            job.abort.signal.throwIfAborted();
+            console.warn(`[ai-transcribe] Translation failed on ${img.originalName}:`, error);
+          }
+          missingEnglish += readings.filter(group => group.some(r => !r.error && r.source.trim() && !r.translation)).length;
+        }
         job.message = `Page ${i + 1}/${imgs.length} · Saving ${kept.length} regions`;
         emit(job);
         // The series detection log: what each detector found here, and what became of it.
@@ -1304,7 +1326,7 @@ async function runTranscribeJob(
       job,
       opts,
       scanned
-        ? `Transcription complete · ${disagreements} regions need a source choice; agreed readings include English`
+        ? `Transcription complete · ${disagreements} regions need a source choice; ${missingEnglish ? `${missingEnglish} regions have missing translations` : opts.skipTranslation ? "translation skipped" : "agreed readings include English"}`
         : "Transcription complete · pages already have regions",
       `Transcribed ${pagesDone}/${imgs.length} pages; retry failed pages in workflow`,
       pagesDone,
@@ -1516,6 +1538,7 @@ function beginAiJob(
 }
 
 export function startAiTranscribe(opts: {
+  excludeAssets?: boolean;
   series: Series;
   episode: Episode;
   user: PublicUser;
@@ -1525,14 +1548,18 @@ export function startAiTranscribe(opts: {
   lang?: OcrLang;
   model?: string;
   imageIds?: string[];
+  /** Skip per-region translation when an authoritative page proofreader will supply translations. */
+  skipTranslation?: boolean;
 }): AiJobSnapshot & { jobId: string } {
   const ocrIds = transcriptionIdsFor(opts.series.id, opts.episode.id);
   assertOcrConsensusInstalled(ocrIds);
   const lang = opts.lang || parseOcrLang(preferences(opts.episode.id, opts.series.id).lang);
-  assertTranslatorTask(
-    chapterTranslator(opts.series.id, opts.episode.id, { engine: opts.engine, model: opts.model }),
-    lang,
-  );
+  if (!opts.skipTranslation) {
+    assertTranslatorTask(
+      chapterTranslator(opts.series.id, opts.episode.id, { engine: opts.engine, model: opts.model }),
+      lang,
+    );
+  }
   const ocrNames = ocrIds.map((id) => liveAssistantName(id)).join(" + ");
   const job = beginAiJob({ ...opts, lang }, "transcribe", `Starting transcription · ${ocrNames || "transcription models"}`);
   void runWithJob(

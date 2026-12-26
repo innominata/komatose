@@ -478,7 +478,7 @@ export const MASK_GROW_MAX = 50;
 export const MASK_GROW_DEFAULT = 10;
 export type PageData = {
   /** Regions Director removed as artwork, so detection and coverage do not add them again. */
-  directorRemovedArtwork?: { box: [number, number, number, number]; evidence: string; runId: string }[];
+  directorRemovedArtwork?: { box: [number, number, number, number]; evidence: string; runId: string; raw?: string }[];
   placedAssets?: import("./cleanAssets").PlacedAsset[];
   geometryFrameId?: string;
   sourcePageIds?: string[];

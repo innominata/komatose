@@ -37,6 +37,7 @@ import {
   STYLE_KEYS,
   styleKeys,
   PAGE_STEPS,
+  pageArtwork,
   pageStepLabel,
   pageStepStamp,
   type PageData,
@@ -997,7 +998,7 @@ export async function fitRegion(
   episode: Episode,
   id: string,
   expected: number,
-  opts: { resetStyle?: boolean; style?: Partial<TextStyle>; inheritStyle?: boolean; preserveStyle?: boolean } = {},
+  opts: { resetStyle?: boolean; style?: Partial<TextStyle>; inheritStyle?: boolean; preserveStyle?: boolean; contrastArtwork?: string } = {},
 ) {
   const line = (await listLines(episode.id)).find((l) => l.id === id);
   if (!line) throw new WorkflowError("Region not found", 404);
@@ -1017,13 +1018,17 @@ export async function fitRegion(
     else delete data.styleFromSeries;
   }
   const style = resolveStyle(line, data, episode.id, series.id);
-  if (!opts.preserveStyle && style.autoContrast !== false) {
-    const background = p.cleaned || p.cleanBase || p.prepared;
+  if ((!opts.preserveStyle || opts.contrastArtwork) && style.autoContrast !== false) {
+    const background = opts.contrastArtwork || pageArtwork(p);
     const bytes = background ? await readAsset(background) : await readWorkingOrOrig(series.slug, episode.slug, img.filename);
     if (!bytes) throw new WorkflowError("Page image is missing");
     const polygon = regionPolygon(line, data, img).map(p => ({ x: p.x / img.width, y: p.y / img.height }));
     style.fill = await contrastingText(bytes, polygon);
     style.outline = style.fill === "#000000" ? "#ffffff" : "#000000";
+    // Director keeps the region's font, transforms and inheritance. Store only
+    // the sampled colours with the layout so its key matches the resolved style.
+    if (opts.preserveStyle)
+      data.style = { ...data.style, fill: style.fill, outline: style.outline };
   }
   if (!opts.preserveStyle) data = { ...data, style: opts.inheritStyle ? pickStyle(opts.style) : pickStyle(style) };
   const seriesFonts = listFonts(series.id);
@@ -1151,7 +1156,7 @@ export async function typesetRegions(
     errors: string[];
   }) => void,
   operation = localOperation,
-  opts: { savedStyle?: boolean; preserveStyle?: boolean } = {},
+  opts: { savedStyle?: boolean; preserveStyle?: boolean; contrastArtwork?: string } = {},
 ) {
   const geometryLines = opts.savedStyle ? [] : await listLines(episode.id);
   const errors: string[] = [];
@@ -1225,7 +1230,10 @@ export async function typesetRegions(
             if (value !== undefined) Object.assign(style, { [key]: value });
           }
           await fitRegion(series, episode, line.id, region.revision, { style, inheritStyle: true });
-        } else await fitRegion(series, episode, line.id, region.revision, { preserveStyle: opts.preserveStyle });
+        } else await fitRegion(series, episode, line.id, region.revision, {
+          preserveStyle: opts.preserveStyle,
+          contrastArtwork: opts.contrastArtwork,
+        });
         completed++;
       } catch (e) {
         errors.push(

@@ -111,6 +111,11 @@ export type DirectorTask = (typeof DIRECTOR_TASKS)[number]["id"];
 export const ALL_DIRECTOR_TASKS: DirectorTask[] = DIRECTOR_TASKS.map(
   (task) => task.id,
 );
+/** Both readers supply the same raw reading. Applying it to regions is a separate task. */
+export function directorTaskCount(tasks: readonly DirectorTask[]) {
+  return new Set(tasks.map(task => task === "localize-raw" ? "request-raw" : task)).size;
+}
+export const DIRECTOR_TASK_COUNT = directorTaskCount(ALL_DIRECTOR_TASKS);
 export const SAVED_DIRECTOR_TASKS: DirectorTask[] = ['prepare', 'regions', 'classify', 'proofread-raw', 'typeset'];
 export function directorTaskStages(tasks: readonly DirectorTask[]) {
   return new Set<DirectorStage>(
@@ -236,3 +241,19 @@ export function latinOrNumbersOnly(source: string) {
     (ch) => !/\p{L}/u.test(ch) || /\p{Script=Latin}/u.test(ch),
   );
 }
+
+export type DirectorIssuePage = {
+  id: string;
+  pageNumber: number;
+  state: string;
+  stage: DirectorStage | null;
+  runId: string | null;
+  tasks: DirectorTask[];
+  model: string;
+  findings: DirectorFinding[];
+};
+export type DirectorIssues = {
+  pages: DirectorIssuePage[];
+  active: { id: string; message: string } | null;
+  latest: { id: string; message: string } | null;
+};

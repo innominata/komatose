@@ -196,3 +196,23 @@ test('regions saved before the rename with backend `koharu` count as SAM-TS-L', 
   assert.equal(canonicalModelId('ctd'), 'ctd');
   assert.ok(isSamTsL('Koharu-SAM-TS-L') && !isSamTsL('sam'));
 });
+
+test('a spanning mask corroborates separate high-confidence balloons under strict cross-checking', () => {
+  const rows = text(fuseDetections([
+    r('rtdetr', 'bubble', .98, [0, 0, 400, 400]),
+    r('rtdetr', 'bubble', .98, [500, 700, 900, 1100]),
+    r('rtdetr', 'text_bubble', .96, [50, 100, 350, 300]),
+    r('rtdetr', 'text_bubble', .96, [550, 800, 850, 1000]),
+    r('sam-ts-l', 'text', .8, [0, 120, 1000, 1000]),
+  ], { rtdetrAlone: false }));
+  assert.deepEqual(rows.map(row => row.box), [[50, 100, 350, 300], [550, 800, 850, 1000]]);
+  assert.ok(rows.every(row => row.sources.includes('sam-ts-l')));
+});
+
+test('an isolated leading glyph extends its dialogue box only inside the same balloon', () => {
+  const dialogue = r('rtdetr', 'text_bubble', .96, [140, 200, 630, 500]);
+  const glyph = r('sam-ts-l', 'text', .8, [95, 220, 135, 290]);
+  const balloon = r('rtdetr', 'bubble', .98, [50, 100, 660, 560]);
+  assert.deepEqual(text(fuseDetections([balloon, dialogue, glyph])).map(row => row.box), [[95, 200, 630, 500]]);
+  assert.equal(text(fuseDetections([dialogue, glyph])).length, 2);
+});

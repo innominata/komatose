@@ -226,8 +226,19 @@ export function fuseDetections(
   const crossChecked = detectors.size > 1;
   // With no box detector at all, SAM-TS-L's segments are the only proposals there are.
   const samTsLOnly = detectors.size === 0;
+  // A single mask can span distinct balloons. Its area makes it a poor
+  // individual vote, but it corroborates the lettering in both balloons.
+  const spanning = new Map<Candidate, Candidate[]>();
+  for (const mask of text.filter(c => c.source === "sam-ts-l")) {
+    const held = text.filter(c => c.source === "rtdetr" && c.cls === "text_bubble" &&
+      c.score >= 0.9 && inside(c.box, mask.box) >= FUSION.fragmentInside && balloonOf(c.box, balloons));
+    if (new Set(held.map(c => balloonOf(c.box, balloons))).size >= 2) spanning.set(mask, held);
+  }
+  const supported = new Set([...spanning.values()].flat());
   const backed = text
     .filter((c) => {
+      if (spanning.has(c)) return false;
+      if (supported.has(c)) return true;
       if (c.source === "sam-ts-l") return samTsLOnly || text.some((d) => secondOpinion(c, d));
       // A lone box detector has nobody to check it, except RT-DETR when told to wait for a second opinion.
       const unchecked = !crossChecked && !(c.source === "rtdetr" && opts.rtdetrAlone === false);
@@ -266,7 +277,7 @@ export function fuseDetections(
     seeds.push({ lead: c, members: [c] });
   }
 
-  if (FUSION.adoptLettering && !samTsLOnly) adoptLettering(seeds, text, balloons, opts.minAdoptPx ?? 0);
+  if (FUSION.adoptLettering && !samTsLOnly) adoptLettering(seeds, text.filter(c => !spanning.has(c)), balloons, opts.minAdoptPx ?? 0);
 
   const fused: FusedRegion[] = seeds.map(({ lead, members }) => {
     // Only RT-DETR and COO say whether lettering sits in a bubble.
@@ -275,6 +286,9 @@ export function fuseDetections(
     const scores: Partial<Record<DetectorSource, number>> = {};
     const note = (c: Candidate) => { scores[c.source] = Math.max(scores[c.source] ?? 0, Math.round(c.score * 1000) / 1000); };
     members.forEach(note);
+    for (const [mask, held] of spanning) {
+      if (held.some(c => members.includes(c))) { sources.add(mask.source); note(mask); }
+    }
     for (const d of text) if (!members.includes(d) && members.some((m) => secondOpinion(m, d))) { sources.add(d.source); note(d); }
     const { source: _source, ...rest } = lead;
     return {
@@ -332,6 +346,21 @@ function adoptLettering(seeds: { lead: Candidate; members: Candidate[] }[], text
     if ((block.fill ?? 0) > FUSION.solidFill || (block.stroke ?? 0) > side * FUSION.solidStroke) continue;
     // A block spanning several regions is a line-grouping artefact.
     if (boxed.filter((s) => inside(s.lead.box, block.box) >= FUSION.fragmentInside).length >= FUSION.containerHolds) continue;
+    // A clipped first or last glyph can sit entirely outside the text
+    // box. Require a unique adjacent line in the same balloon.
+    const wall = balloonOf(block.box, balloons);
+    const adjacent = wall && near.filter(({ lead }) =>
+      lead.cls === "text_bubble" && balloonOf(lead.box, balloons) === wall &&
+      area(block.box) <= area(lead.box) * 0.1 &&
+      block.box[1] >= lead.box[1] && block.box[3] <= lead.box[3] &&
+      gap(block.box, lead.box) <= side * FUSION.reachShare &&
+      area(union(block.box, lead.box)) <= area(lead.box) * 1.2);
+    if (adjacent?.length === 1) {
+      const seed = adjacent[0];
+      seed.lead = { ...seed.lead, box: union(seed.lead.box, block.box) };
+      seed.members.push(block);
+      continue;
+    }
     loose.push(block);
   }
   // Join loose blocks within reach of each other in the same place.

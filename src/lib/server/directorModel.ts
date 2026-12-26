@@ -20,10 +20,10 @@ export function forgetDirectorModelState(runId: string) {
   unavailable.delete(runId);
 }
 const transient =
-  /timeout|timed out|fetch failed|network|ECONN|429|50[0234]|temporar|rate limit/i;
+  /timeout|timed out|fetch failed|network|ECONN|^terminated$|429|50[0234]|temporar|rate limit/i;
 // llama-swap reports a reply that fails the JSON schema as an HTTP 502. That is a bad
 // answer, not an unavailable model: correct it, and never put the model on cooldown.
-const invalidOutput = /structured_output_failed|failed the JSON Schema/i;
+const invalidOutput = /structured_output_failed|failed the JSON Schema|returned empty content|model did not return JSON/i;
 // A reply cut off at the output limit: retry once with a larger budget and a demand for brevity.
 const truncated = /finish_reason=length|output was incomplete|increase the output budget/i;
 const isTransient = (message: string) =>
@@ -45,6 +45,7 @@ export type DirectorModelCall = <T>(
   schema: any,
   /** Kept in the log with the request and never sent: which regions it covers, its strip. */
   log?: Record<string, unknown>,
+  validate?: (result: T) => string | undefined,
 ) => Promise<T>;
 export function directorModel(
   selected: TaskEngine,
@@ -58,6 +59,7 @@ export function directorModel(
     images: Buffer[],
     schema: any,
     log?: Record<string, unknown>,
+    validate?: (result: T) => string | undefined,
   ): Promise<T> => {
     let last: unknown;
     let failedModel: TaskEngine | undefined;
@@ -93,6 +95,8 @@ export function directorModel(
           reason: last instanceof Error ? last.message : String(last),
         });
       let correction = "";
+      let responseCorrection = "";
+      let unavailableServer = false;
       let maxTokens: number | undefined;
       let budget = 0;
       let timedOut = false;
@@ -113,13 +117,14 @@ export function directorModel(
             system,
             prompt: JSON.stringify({
               purpose,
-              data,
+              data: responseCorrection ? { ...(data as object), responseCorrection } : data,
               ...(correction ? { correction } : {}),
             }),
             images,
             schema,
             model: model.model,
             thinking: false,
+            temperature: attempt === 0 ? 0 : 0.2,
             ...(maxTokens ? { maxTokens } : {}),
             ...(validatingServers.has(row.id) ? { looseSchema: true } : {}),
           };
@@ -135,6 +140,12 @@ export function directorModel(
             abort: requestSignal,
           });
           event("automation:response", { purpose, model, output });
+          // Schema errors and content errors share a single request budget.
+          const invalid = validate?.(output as T);
+          if (invalid) {
+            responseCorrection = `The previous response was rejected: ${invalid}. Correct that response using the supplied regions and exact IDs; do not change unrelated decisions.`;
+            throw new ModelTaskError("failed_validation", responseCorrection);
+          }
           if (ctx) unavailable.get(ctx.runId)?.delete(key);
           return output as T;
         } catch (error) {
@@ -159,20 +170,27 @@ export function directorModel(
           if (shapeRejected.test(message)) {
             try { validatingServers.add(resolveLiveAssistant(model.engine, model.model).row.id); } catch { /* row gone */ }
           }
-          if (
-            ((error instanceof ModelTaskError &&
-              error.outcome === "failed_validation") ||
-              invalidOutput.test(message)) &&
-            !correction
-          ) {
+          const badReply = (error instanceof ModelTaskError && error.outcome === "failed_validation") ||
+            error instanceof SyntaxError || invalidOutput.test(message) || truncated.test(message);
+          unavailableServer = !badReply && isTransient(message);
+          if (attempt === 2) break;
+          if (badReply) {
             if (truncated.test(message)) {
               maxTokens = 2 * budget;
               correction = "Your last response was cut off before the JSON closed. Keep every text field to one or two short sentences, and return exactly the requested JSON schema.";
-            } else
-              correction = `Your last response was invalid: ${message}. Return exactly the requested JSON schema.`;
+            } else {
+              const field = /\$\.(\w+)\[\d+\]\.lineId/.exec(message)?.[1];
+              const ids = field && schema?.properties?.[field]?.items?.properties?.lineId?.enum;
+              const guidance = Array.isArray(ids)
+                ? ` Copy each lineId verbatim. Allowed values for ${field}: ${JSON.stringify(ids)}. Omit unsupported optional edits.`
+                : "";
+              correction = `Your last response was invalid: ${message}. Return exactly the requested JSON schema.${guidance}`;
+            }
+            if (attempt) correction += " Start again from the input. Do not repeat the rejected answer.";
+            event("retry", { purpose, model, attempt: attempt + 2, delayMs: 0, error: message });
             continue;
           }
-          if (attempt === 2 || !isTransient(message)) break;
+          if (!unavailableServer) break;
           if (ctx?.imageId)
             sqlite
               .prepare(
@@ -181,7 +199,7 @@ export function directorModel(
               .run(ctx.episodeId, ctx.imageId);
           event("retry", {
             purpose,
-            attempt: attempt + 1,
+            attempt: attempt + 2,
             delayMs: 1000 * 2 ** attempt,
             error: message,
           });
@@ -192,7 +210,7 @@ export function directorModel(
         ctx &&
         !timedOut &&
         last instanceof Error &&
-        isTransient(last.message)
+        unavailableServer
       ) {
         const failures = unavailable.get(ctx.runId) || new Map();
         failures.set(key, { until: Date.now() + 60_000, error: last });

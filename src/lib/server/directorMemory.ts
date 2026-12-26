@@ -548,12 +548,18 @@ export async function loadSeriesMemory(
     const byPage = new Map<string, typeof matches>();
     for (const item of matches) if (!learnedIds.has(item.id)) byPage.set(item.imageId, [...(byPage.get(item.imageId) || []), item]);
     const spread: typeof matches = [];
-    for (let round = 0; spread.length + learned.length < EXAMPLES_PER_TYPE; round++) {
+    // When classification asks for a bounded number of new examples per uncertain type,
+    // keep all cached examples and cap only the newly added ones for this call.
+    const typeCap =
+      options.limit != null && !options.learnMissing
+        ? Math.min(EXAMPLES_PER_TYPE, learned.length + Math.max(0, options.limit))
+        : EXAMPLES_PER_TYPE;
+    for (let round = 0; spread.length + learned.length < typeCap; round++) {
       const next = [...byPage.values()].map((list) => list[round]).filter(Boolean);
       if (!next.length) break;
       spread.push(...next);
     }
-    selected.push(...[...learned, ...spread].slice(0, EXAMPLES_PER_TYPE));
+    selected.push(...[...learned, ...spread].slice(0, typeCap));
   }
   const examples: MemoryExample[] = [];
   const warnings: string[] = [];

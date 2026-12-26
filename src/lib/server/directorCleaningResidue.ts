@@ -60,6 +60,7 @@ const difference = (data: Buffer, pixel: number, colour: number[]) => {
 function locateInterior(
   image: Pixels,
   region: CleaningRegion,
+  coverage = .98,
 ): Interior | undefined {
   const box = rect(region, image);
   if (!box) return;
@@ -83,8 +84,9 @@ function locateInterior(
   );
   // The centre can be the white counter INSIDE a glyph (e.g. ㅇ or O).
   // Prefer the surrounding background at the text box's corner.
-  const cx = box.left,
-    cy = box.top;
+  // A box reaching the border can have its corner outside the bubble.
+  const cx = coverage < .98 ? (box.left + box.right) / 2 : box.left,
+    cy = coverage < .98 ? (box.top + box.bottom) / 2 : box.top;
   let seed = -1,
     distance = Infinity;
   for (let y = box.top; y < box.bottom; y++)
@@ -171,11 +173,11 @@ function locateInterior(
       )
         enclosed++;
     }
-  if (enclosed < boxArea * 0.98) return;
+  if (enclosed < boxArea * coverage) return;
   return { mask, x: x0, y: y0, width, height, colour };
 }
 
-function findInterior(image: Pixels, region: CleaningRegion) {
+function findInterior(image: Pixels, region: CleaningRegion, coverage = .98) {
   const box = rect(region, image);
   if (!box) return;
   // A tall webtoon must not allocate a full-page flood queue for every bubble.
@@ -209,6 +211,7 @@ function findInterior(image: Pixels, region: CleaningRegion) {
         (h * image.height) / height,
       ],
     },
+    coverage,
   );
   if (result) {
     result.x += left;
@@ -330,7 +333,7 @@ export function flatEnclosureInspector(rawBytes: Buffer) {
   const raw = decode(rawBytes);
   return async (region: CleaningRegion) => {
     const image = await raw;
-    const interior = findInterior(image, region);
+    const interior = findInterior(image, region) ?? findInterior(image, region, .72);
     if (interior && flatBackground(image, interior, [region])) return true;
     const outer = rect(region, image, 12), inner = rect(region, image, 2);
     if (!outer || !inner) return false;
@@ -730,4 +733,159 @@ export function cleaningSeamInspector(rawBytes:Buffer,regions:CleaningRegion[]) 
     }
     return findings;
   };
+}
+
+/** Bridge short ink notches joined to a flat balloon's outline between known paper pixels. */
+function bridgedPaper(interior: Interior): Uint8Array {
+  const { width: w, height: h, mask } = interior;
+  const paper = mask.slice();
+  const span = Math.min(48, Math.floor(Math.min(w, h) / 4));
+  // Trace chords at several slopes. Horizontal and 45-degree chords alone
+  // leave a triangular stub where a character joins a shallow curved edge.
+  function bridge(dx: number, dy: number) {
+    const step = dy * w + dx;
+    const limit = Math.floor(span / Math.max(Math.abs(dx), dy));
+    function scan(x: number, y: number) {
+      let gap = Infinity;
+      for (let p = y * w + x; x >= 0 && x < w && y < h; x += dx, y += dy, p += step) {
+        if (!mask[p]) { gap++; continue; }
+        if (gap < limit)
+          for (let i = 1; i <= gap; i++) paper[p - i * step] = 1;
+        gap = 0;
+      }
+    }
+    for (let y = 0; y < dy; y++)
+      for (let x = 0; x < w; x++) scan(x, y);
+    for (let y = dy; y < h; y++)
+      for (let i = 0; i < Math.abs(dx); i++) scan(dx > 0 ? i : w - 1 - i, y);
+  }
+  bridge(1, 0);
+  bridge(0, 1);
+  for (const [dx, dy] of [[1, 1], [2, 1], [1, 2], [3, 1], [1, 3], [3, 2], [2, 3]]) {
+    bridge(dx, dy);
+    bridge(-dx, dy);
+  }
+  return paper;
+}
+
+/**
+ * Deterministically flatten faint neural-inpainting ghosts/smudges inside a verified
+ * uniform-colour balloon interior. Only runs when RAW proves the balloon has a flat
+ * single-colour background, stays inset inside the interior so borders survive, and
+ * only snaps near-paper pixels (diff <= 48) so dark ink or artwork is never erased.
+ */
+export async function flattenBubbleInterior(
+  rawBytes: Buffer,
+  candidateBytes: Buffer,
+  target: CleaningRegion,
+  others: CleaningRegion[],
+): Promise<{ png: Buffer; pixels: number } | undefined> {
+  const [raw, candidate] = await Promise.all([decode(rawBytes), decode(candidateBytes)]);
+  if (raw.width !== candidate.width || raw.height !== candidate.height) return;
+  const interior = findInterior(raw, target) ?? findInterior(raw, target, 0.72);
+  const box = rect(target, candidate, 4);
+  if (!interior || !box || !flatBackground(raw, interior, [target, ...others])) return;
+  const paper = bridgedPaper(interior);
+  const { width: w, height: h, x: left, y: top, colour } = interior;
+  const protectedBoxes = others.map((r) => rect(r, candidate, 1));
+  const out = Buffer.from(candidate.data);
+  let pixels = 0;
+  for (let y = Math.max(2, box.top - top); y < Math.min(h - 2, box.bottom - top); y++) {
+    for (let x = Math.max(2, box.left - left); x < Math.min(w - 2, box.right - left); x++) {
+      const p = y * w + x;
+      // Require a 2px inset inside the bridged paper mask so the bubble outline is never touched.
+      if (!paper[p] || !paper[p - 2] || !paper[p + 2] || !paper[p - 2 * w] || !paper[p + 2 * w]) continue;
+      const px = left + x, py = top + y;
+      if (protectedBoxes.some((b) => b && px >= b.left && px < b.right && py >= b.top && py < b.bottom)) continue;
+      const idx = py * candidate.width + px;
+      const diff = difference(out, idx, colour);
+      // Only flatten faint grey ghosts/smudges near the paper tone; leave dark ink/strokes alone.
+      if (diff === 0 || diff > 48) continue;
+      out[idx * 3] = colour[0];
+      out[idx * 3 + 1] = colour[1];
+      out[idx * 3 + 2] = colour[2];
+      pixels++;
+    }
+  }
+  if (!pixels) return;
+  const png = await sharp(out, { raw: { width: candidate.width, height: candidate.height, channels: 3 } })
+    .png()
+    .toBuffer();
+  return { png, pixels };
+}
+
+/** Repair small remnants on a flat balloon, including ink joined to its outline.
+ * A touching stroke looks like a notch in the flood. Bridge short notches only
+ * between known paper pixels, never extrapolate through an outer edge. */
+export async function bubbleCircleMask(bytes: Buffer, target: CleaningRegion, others: CleaningRegion[]) {
+  const image = await decode(bytes);
+  const interior = findInterior(image, target, 0.72);
+  const box = rect(target, image, 3);
+  if (!interior || !box || !flatBackground(image, interior, [target, ...others])) return;
+  const { width: w, height: h, x: left, y: top, colour } = interior;
+  const paper = bridgedPaper(interior);
+  const protectedBoxes = others.map((r) => rect(r, image, 1));
+  const ink = new Uint8Array(w * h);
+  const allowed = new Uint8Array(w * h);
+  for (let y = Math.max(1, box.top - top); y < Math.min(h - 1, box.bottom - top); y++)
+    for (let x = Math.max(1, box.left - left); x < Math.min(w - 1, box.right - left); x++) {
+      const p = y * w + x,
+        px = left + x,
+        py = top + y;
+      if (
+        !paper[p] ||
+        protectedBoxes.some((b) => b && px >= b.left && px < b.right && py >= b.top && py < b.bottom)
+      )
+        continue;
+      allowed[p] = 1;
+      if (difference(image.data, py * image.width + px, colour) >= 32) ink[p] = 1;
+    }
+  const pixels = Buffer.alloc(image.width * image.height);
+  const queue = new Int32Array(ink.length);
+  let circles = 0;
+  for (let start = 0; start < ink.length; start++) {
+    if (!ink[start]) continue;
+    let count = 1,
+      x0 = w,
+      y0 = h,
+      x1 = 0,
+      y1 = 0;
+    queue[0] = start;
+    ink[start] = 0;
+    for (let i = 0; i < count; i++) {
+      const p = queue[i],
+        x = p % w,
+        y = Math.floor(p / w);
+      x0 = Math.min(x0, x);
+      x1 = Math.max(x1, x);
+      y0 = Math.min(y0, y);
+      y1 = Math.max(y1, y);
+      for (const d of [-w - 1, -w, -w + 1, -1, 1, w - 1, w, w + 1]) {
+        if (!ink[p + d]) continue;
+        ink[p + d] = 0;
+        queue[count++] = p + d;
+      }
+    }
+    // A concave outline can leave a thin crescent between paper samples.
+    // Require the stroke to extend into the interior before masking it.
+    if (
+      count < 4 ||
+      !queue
+        .subarray(0, count)
+        .some((p) => paper[p - 3] && paper[p + 3] && paper[p - 3 * w] && paper[p + 3 * w])
+    )
+      continue;
+    const cx = (x0 + x1) / 2,
+      cy = (y0 + y1) / 2;
+    const radius = Math.ceil(Math.hypot(x1 - x0, y1 - y0) / 2) + 2;
+    if (radius > Math.min(96, Math.min(w, h) / 3) || ++circles > 12) return;
+    for (let y = Math.max(0, Math.floor(cy - radius)); y <= Math.min(h - 1, cy + radius); y++)
+      for (let x = Math.max(0, Math.floor(cx - radius)); x <= Math.min(w - 1, cx + radius); x++)
+        if (allowed[y * w + x] && (x - cx) ** 2 + (y - cy) ** 2 <= radius ** 2)
+          pixels[(top + y) * image.width + left + x] = 255;
+  }
+  if (!circles) return;
+  return sharp(pixels, { raw: { width: image.width, height: image.height, channels: 1 } })
+    .png()
+    .toBuffer();
 }

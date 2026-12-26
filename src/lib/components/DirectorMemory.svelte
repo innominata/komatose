@@ -246,7 +246,7 @@
           /></label
         >
         <p>
-          Temporary request failures receive up to two retries. Only configured
+          Invalid Director replies and temporary server failures receive up to two retries. Only configured
           models are used.
         </p>
         <label
@@ -258,9 +258,9 @@
           /></label
         >
         <p>
-          Pages read, classified, translated and fitted at once. Cleaning runs
-          beside them in its own lane, one page at a time, so the image models
-          never overlap. Final checks wait for both.
+          Pages can be prepared and read in parallel. Localize Raw, follow-ups
+          and proofreading finish in page order to preserve context. Cleaning
+          runs alongside text work, one page at a time.
         </p>
       </details>
       <div class="buttons">

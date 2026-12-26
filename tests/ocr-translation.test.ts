@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test,after} from 'node:test';
 import {id,calls,cleanup,store} from './task-adapter-fixture';
-const {translateOcrSource}=await import('../src/lib/server/ocrReview');
+const {translateOcrSource, translateOcrPage}=await import('../src/lib/server/ocrReview');
 const {reviewSource}=await import('../src/lib/server/regionAi');
 after(cleanup);
 test('OCR English uses the selected translator package with language and glossary',async()=>{
@@ -12,6 +12,24 @@ test('OCR English uses the selected translator package with language and glossar
  assert.equal(last.input.lang,'japanese');
  assert.equal(last.input.seriesGlossary,'Name');
  assert.equal(last.attachments.length,0);
+});
+test('chapter OCR sends one indexed page with distinct readings and repeated dialogue', async () => {
+  const before = (await calls()).length;
+  const regions: import('../src/lib/ocrConsensus').OcrReading[][] = [
+    [{ model: 'a', source: '待って' }, { model: 'b', source: '待って' }],
+    [{ model: 'a', source: '誰ですか' }, { model: 'b', source: '誰だ' }],
+    [{ model: 'a', source: '待って' }, { model: 'b', source: '失敗', error: 'failed' }],
+  ];
+  await translateOcrPage(regions, new AbortController().signal, { engine: id, lang: 'japanese' }, 'Page 2');
+  const requests = (await calls()).slice(before);
+  assert.equal(requests.length, 1);
+  const { input } = requests[0];
+  assert.equal(input.pageLabel, 'Page 2');
+  assert.ok(!input.ocrSource);
+  assert.deepEqual(input.boxes.map((box: { source: string }) => box.source), ['待って', '誰ですか', '誰だ', '待って']);
+  assert.deepEqual(regions.flat().map(r => r.translation), [
+    'Test. 待って', 'Test. 待って', 'Test. 誰ですか', 'Test. 誰だ', 'Test. 待って', undefined,
+  ]);
 });
 test('reader without enquiry supplies source and selected translator supplies attributed English',async()=>{
  const result=await reviewSource({engine:id,model:''},Buffer.from('fixture'),undefined,'japanese',{engine:id});

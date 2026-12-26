@@ -130,6 +130,7 @@
     reorderFromId = "",
     onreorderclick,
     onstylebrush,
+    ontypebrush,
     onassigncharacter,
     ondeleteregion,
     startPolygonDrag,
@@ -152,6 +153,7 @@
     speakerLabelFor?: (id: string) => string;
     /** Director's note that it could not apply the saved proofread to a region, while current. */
     regionDirectorNote?: (line: LineRow) => string | undefined;
+    ontypebrush?: (id: string) => void;
     onassigncharacter?: (id: string) => void;
     /** The Review step's Delete region tool: a click deletes the region. */
     ondeleteregion?: (id: string) => void;
@@ -1090,7 +1092,7 @@
       class:zoom-tool={zooming}
       class:brush-tool={!zooming && (((tool === "brush" || tool === "erase") && !maskWand) || tool === "clone-stamp" || tool === "blur" || tool === "restore" || tool === "raw")}
       class:click-tool={!zooming && (tool === "bubble-fill" || tool === "mask-grow" || ((tool === "brush" || tool === "erase") && maskWand))}
-      class:style-brush-tool={tool === "style-brush"}
+      class:style-brush-tool={tool === "style-brush" || tool === "type-brush"}
       style={`aspect-ratio:${page.width}/${page.height};--page-w:${reviewSideBySide ? `calc(${zoom / 2}% - 8px)` : `${zoom}%`};width:var(--page-w)`}
       oncontextmenu={handleContext}
       ondragover={e=>{if(step==='Clean'&&canClean&&e.dataTransfer?.types.includes(ASSET_DRAG_TYPE)){e.preventDefault();e.dataTransfer.dropEffect='copy';return;}
@@ -1361,7 +1363,7 @@
               stroke-width={lineId === l.id || reorderFromId === l.id ? 3 : 1.5}
               stroke-dasharray={reorderFromId === l.id ? "6 4" : undefined}
               vector-effect="non-scaling-stroke"
-              pointer-events={["select", "reorder", "style-brush", 'assign-character', 'delete-region'].includes(tool) ? "all" : "none"}
+              pointer-events={["select", "reorder", "style-brush", 'assign-character', 'type-brush', 'delete-region'].includes(tool) ? "all" : "none"}
               role="button"
               tabindex="0"
               aria-label={`Region ${i + 1}, ${labelFor(l.lineType)}${speaker ? `, speaker ${speaker}` : ''}${overflow ? ", text overflow" : ""}${missing ? `, ${missingRegionCopyLabel(missing)}` : ""}${directorNote ? ", Director could not apply the saved proofread" : ""}`}
@@ -1373,7 +1375,7 @@
                 openActions(e, page.id, l.id);
               }}
               onpointerdown={(e) => {
-                if (tool === "reorder" || tool === "style-brush" || tool === 'assign-character' || tool === 'delete-region') {
+                if (tool === "reorder" || tool === "style-brush" || tool === 'assign-character' || tool === 'type-brush' || tool === 'delete-region') {
                   e.stopPropagation();
                   return;
                 }
@@ -1383,6 +1385,7 @@
                 e.stopPropagation();
                 if (tool === "reorder") onreorderclick?.(l.id);
                 else if (tool === "style-brush") onstylebrush(l.id);
+                else if (tool === 'type-brush') ontypebrush?.(l.id);
                 else if (tool === 'assign-character') onassigncharacter?.(l.id);
                 else if (tool === 'delete-region') ondeleteregion?.(l.id);
                 else selectLine(l.id, "page");
@@ -1391,6 +1394,7 @@
                 if (e.key !== "Enter") return;
                 if (tool === "reorder") onreorderclick?.(l.id);
                 else if (tool === "style-brush") onstylebrush(l.id);
+                else if (tool === 'type-brush') ontypebrush?.(l.id);
                 else if (tool === 'assign-character') onassigncharacter?.(l.id);
                 else if (tool === 'delete-region') ondeleteregion?.(l.id);
                 else selectLine(l.id, "page");
@@ -1405,7 +1409,7 @@
               <circle r="10" fill={color} stroke="#000" stroke-opacity="0.35" />
               <text y="3.8" text-anchor="middle">{i + 1}</text>
             </g>
-            {#if selectedRegion || (tool === 'assign-character' && speaker)}
+            {#if selectedRegion || tool === 'type-brush' || (tool === 'assign-character' && speaker)}
               <g
                 class="region-label"
                 transform={`translate(${labelX} ${labelY}) scale(${regionLabelScale})`}

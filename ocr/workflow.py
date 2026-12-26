@@ -1345,7 +1345,28 @@ def model_inpaint(img, mask, method, device):
     sm = cv2.copyMakeBorder(sm,0,(-sh)%8,0,(-sw)%8,cv2.BORDER_CONSTANT)
     if method == 'lama':
         import worker
-        result = worker._lama_run(small, sm, device)
+        try:
+            result = worker._lama_run(small, sm, device)
+        except RuntimeError as e:
+            if 'out of memory' not in str(e).lower() or not str(device).startswith('cuda'):
+                raise
+            import torch
+            torch.cuda.empty_cache()
+            # Retry at a smaller crop side on GPU, falling back to CPU if VRAM is still tight.
+            smaller_scale = min(1.0, 640 / max(sh, sw))
+            try:
+                if smaller_scale < 0.95:
+                    s2 = cv2.resize(small[:sh, :sw], (max(8, int(sw * smaller_scale)), max(8, int(sh * smaller_scale))))
+                    m2 = cv2.resize(sm[:sh, :sw], (s2.shape[1], s2.shape[0]), interpolation=cv2.INTER_NEAREST)
+                    out2 = worker._lama_run(s2, m2, device)
+                    result = cv2.resize(out2, (sw, sh), interpolation=cv2.INTER_CUBIC)
+                else:
+                    raise
+            except RuntimeError as e2:
+                if 'out of memory' not in str(e2).lower():
+                    raise
+                torch.cuda.empty_cache()
+                result = worker._lama_run(small[:sh, :sw], sm[:sh, :sw], 'cpu')
     else:
         x = np.ascontiguousarray(small[:,:,::-1].transpose(2,0,1))[None].astype(np.float32)/255
         m = (sm>0).astype(np.float32)[None,None]
@@ -1839,7 +1860,7 @@ def _configure_torch(device='cpu'):
     torch.set_num_threads(max(1,int(os.environ.get('SCAN_MODEL_THREADS','4'))))
     if str(device).startswith('cuda') and torch.cuda.is_available():
         try:
-            torch.cuda.set_per_process_memory_fraction(float(os.environ.get('SCAN_GPU_MEMORY_FRACTION','.4')), device)
+            torch.cuda.set_per_process_memory_fraction(float(os.environ.get('SCAN_GPU_MEMORY_FRACTION','.7')), device)
         except RuntimeError:
             pass
 

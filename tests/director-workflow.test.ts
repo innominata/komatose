@@ -1118,6 +1118,8 @@ test("a chapter run directs pages in parallel, cleaning in its own lane", async 
   for (const id of [page.imageId, second.imageId])
     assert.equal(result.pages.find((p) => p.id === id)?.state, "passed", result.pages.find((p) => p.id === id)?.detail);
   const events = sqlite.prepare("SELECT id,image_id,kind,detail FROM director_events WHERE run_id=? ORDER BY id").all(runId) as any[];
+  const sent = events.filter(e=>e.kind==="proofreader:images").map(e=>[e.image_id,JSON.parse(e.detail).mode]);
+  assert.deepEqual(sent, [[page.imageId,"raw"],[page.imageId,"critique"],[second.imageId,"raw"],[second.imageId,"critique"]]);
   const firstRead = events.find((e) => e.image_id === second.imageId && e.kind === "stage" && JSON.parse(e.detail).stage === "read");
   const firstDone = events.find((e) => e.image_id === page.imageId && e.kind === "page" && JSON.parse(e.detail).state === "passed");
   assert.ok(firstRead && firstDone && firstRead.id < firstDone.id, "page 2 starts reading before page 1 finishes");
@@ -1182,6 +1184,25 @@ test("unreadable page does not stop other chapter pages", async () => {
     result.pages.find((p) => p.id === "missing-page")?.state,
     "unresolved",
   );
+});
+
+test("chapter consistency ignores a correction that repeats the saved English", async () => {
+  const page = await seedChapter("chapter-identical", 6);
+  const normal = respond;
+  let checked = false;
+  respond = (purpose, data) => {
+    if (purpose !== "chapter-consistency") return normal(purpose, data);
+    checked = true;
+    const region = data.regions[0];
+    return { issues: [{ lineId: region.id, english: region.english, reason: "Already matches. No issue." }] };
+  };
+  try {
+    const { runId } = await startDirector({ ...page, user, scope: "chapter", model: selected });
+    await waitRun(runId);
+    const result = await directorOverviewAsync(page.episode.id, runId);
+    assert.ok(checked);
+    assert.equal(result.pages[0].state, "passed", result.pages[0].detail);
+  } finally { respond = normal; }
 });
 
 test("a chapter run covers only the ticked pages", async () => {
@@ -1784,6 +1805,7 @@ test("structured Director requests disable Qwen thinking through the HTTP adapte
     );
     assert.equal(bodies.length, 1);
     assert.equal(bodies[0].model, row.slug);
+    assert.equal(bodies[0].temperature, 0);
     assert.deepEqual(bodies[0].chat_template_kwargs, {
       enable_thinking: false,
       reasoning_effort: "none",
@@ -1910,7 +1932,7 @@ test("fallbacks are explicit and malformed outputs get a bounded correction", as
       objectSchema({ answer: requiredString }),
     );
     assert.equal(result.answer, "ok");
-    assert.deepEqual(models, [model.slug, model.slug, fallback.slug]);
+    assert.deepEqual(models, [model.slug, model.slug, model.slug, fallback.slug]);
   } finally {
     globalThis.fetch = saved;
   }
@@ -2342,7 +2364,16 @@ test("progressive cleaning fills balloons, checkpoints successes and escalates o
     assert.equal(f.operations.filter(p=>p.cmd==='bubble-fill').length,0);
   });
   await t.test('damaging balloon fill is not saved and is retried with LaMa',async()=>{
-    const f=await fixture({damageBubble:true,batch:[0,1]});await f.execute();
+    const f=await fixture({damageBubble:true,batch:[0,1],tightPolygon:true});await f.execute();
+    const start = f.operations.findIndex(p=>p.cmd==='bubble-fill');
+    assert.ok(start >= 0);
+    const [selection, retry] = f.operations.slice(start+1);
+    assert.equal(selection.regionMask,true);
+    assert.equal(selection.detect,false);
+    assert.equal(selection.regions.length,1);
+    assert.deepEqual(selection.regions[0][0],{x:.1,y:.1});
+    assert.equal(retry.method,'lama-manga');
+    assert.equal(retry.path,assetPath(f.raw),'Discard the damaged fill before whole-region inpainting');
     assert.equal(f.saved().directorCleaning.regions[f.ids[0]].method,'lama-manga');
   });
   await t.test('an unavailable balloon assessment falls through to detected-text cleaning',async()=>{
@@ -2498,10 +2529,10 @@ test("progressive cleaning fills balloons, checkpoints successes and escalates o
     await f.execute();
     assert.equal(f.operations.filter(p=>p.method===editor).length,0);
   });
-  await t.test('a visually identified plain bubble is protected even when flood fill is ineligible',async()=>{
+  await t.test('a visually identified plain bubble gets a strict trial before inpainting',async()=>{
     const f=await fixture({visualPlain:[0],primary:editor,bubble:false,batch:[0],qwen:[1,2]});
     await f.execute();
-    assert.equal(f.saved().directorCleaning.regions[f.ids[0]].method,'lama-manga');
+    assert.equal(f.saved().directorCleaning.regions[f.ids[0]].method,'bubble-fill');
     assert.equal(f.saved().directorCleaning.regions[f.ids[0]].bubbleToolsOnly,true,'Remember visual bubble protection across resumed runs');
   });
   await t.test('a final-page rejection cannot escalate plain bubbles to an image editor',async()=>{
@@ -2629,12 +2660,30 @@ test("artwork boxed as text is excluded only when a neutral lettering check agre
   assert.equal(getDoc<any>(`page:${page.imageId}`,{}).data.directorRemovedArtwork,undefined);
 });
 
+test("neutral lettering check explicitly counts ellipses and comic punctuation inside balloons as lettering",async()=>{
+  const {regionHasLettering}=await import('../src/lib/server/directorLettering');
+  const raw=await sharp({create:{width:400,height:300,channels:3,background:'#ffffff'}}).png().toBuffer();
+  const seen:string[]=[];
+  const call=(async(purpose:string,system:string)=>{
+    seen.push(`${purpose}:${system}`);
+    return {hasLettering:true,reason:'Ellipsis dots inside a speech balloon.'};
+  }) as any;
+  const line={id:'ellipsis-line',x:.3,y:.3,w:.1,h:.05} as any;
+  const result=await regionHasLettering(call,raw,line);
+  assert.equal(result.hasLettering,true);
+  assert.equal(seen.length,1);
+  assert.match(seen[0],/ellipses '\.\.\.'/);
+  assert.match(seen[0],/speech or thought balloon/);
+  assert.match(seen[0],/hasLettering=true/);
+});
+
 test("outside-lettering close-ups revoke cached halos and invented lines before a passing page verdict",async(t)=>{
   const {cleanDirectorPage}=await import('../src/lib/server/directorCleaning');
   const {readAsset}=await import('../src/lib/server/workflowStore');
   const {digest}=await import('../src/lib/server/directorMemory');
   const editor='qwen-image-edit-2511-lightning';await fixturePasses(editor,['cleaning']);
-  for(const mode of ['repair','unstamped','border','reject','preservation','locked'])await t.test(mode,async()=>{
+  await fixturePasses('lama-manga',['inpaint']);
+  for(const mode of ['repair','unstamped','border','reject','wider','preservation','locked'])await t.test(mode,async()=>{
     const page=await seedChapter(`outside-artifact-${mode}`,31);
     const box=[.3,.3,.3,.2], [x,y,w,h]=box;
     sqlite.prepare('UPDATE lines SET x=?,y=?,w=?,h=?,line_type=? WHERE id=?').run(x,y,w,h,'//',page.lineId);
@@ -2658,10 +2707,15 @@ test("outside-lettering close-ups revoke cached halos and invented lines before 
       assert.equal(purpose,'inspect-cleaning');reviews.push(data);
       if(data.scope==='whole-page')return {safe:true,problem:'none',reason:'Tall-page preview appears clear'};
       assert.equal(data.regions[0].source,undefined);assert.equal(data.repairFinding,undefined);assert.equal(data.findings,undefined);
-      if(data.check==='residue'){assert.equal(images.length,2);assert.match(system,/No raw source/);assert.ok(!schema.properties.artworkDefects.items.enum.includes('invented-stroke'));}
+      if(data.check==='residue'){
+        assert.equal(images.length,2);
+        assert.match(system,/No raw source/);
+        assert.match(system,/surrounding artwork/);
+        assert.ok((await sharp(images[0]).metadata()).width! >= 270, 'show the wider pattern around the 120px target');
+        assert.ok(!schema.properties.artworkDefects.items.enum.includes('invented-stroke'));}
       else {assert.equal(data.check,'artwork-preservation');assert.equal(images.length,3);assert.match(system,/Fail only a stroke that continues nothing visible outside the covered area/);assert.ok((await sharp(images[2]).metadata()).width!>700);assert.deepEqual(schema.properties.problem.enum,['none','artwork-damage']);assert.ok(!schema.properties.artworkDefects.items.enum.includes('remaining-lettering'));}
-      const bad=data.check==='artwork-preservation'?mode==='preservation':mode==='preservation'?false:data.method==='existing-artwork-detail'||mode==='reject';
-      return {safe:true,problem:'none',artworkDefects:bad?[data.check==='residue'?'lettering-outline':'invented-stroke']:[],reason:bad?'Pale lettering halo or new diagonal black streak':'Background continuous; original short speaker leader preserved'};
+      const bad=data.check==='artwork-preservation'?mode==='preservation':mode==='preservation'?false:data.method==='existing-artwork-detail'||mode==='reject'||mode==='wider';
+      return {safe:true,problem:mode==='wider'?'remaining-text':'none',artworkDefects:bad?[data.check==='residue'?'lettering-outline':'invented-stroke']:[],reason:bad?'Pale lettering halo or new diagonal black streak':'Background continuous; original short speaker leader preserved'};
     })as any;
     const imageOperation=async(payload:any)=>{
       operations.push(payload);
@@ -2670,7 +2724,7 @@ test("outside-lettering close-ups revoke cached halos and invented lines before 
         if(!payload.regionMask)assert.equal(payload.detect,true);
         const p=payload.regions[0];
         const artifact=await storeAsset(await sharp(Buffer.from(`<svg width="400" height="300"><rect width="400" height="300" fill="black"/><polygon points="${p.map((q:any)=>`${q.x*400},${q.y*300}`).join(' ')}" fill="white"${payload.detect?` stroke="white" stroke-width="${2*payload.expansion}" stroke-linejoin="round" shape-rendering="crispEdges"`:''}/></svg>`)).png().toBuffer());
-        return {artifact,result:{}};
+        return { artifact, result: mode === 'wider' ? { pixels: 200 } : {} };
       }
       assert.equal(payload.cmd,'clean');
       assert.deepEqual(await readFile(payload.path),await readAsset(raw),'Repair starts from original lettering rather than its invented streak');
@@ -2693,6 +2747,11 @@ test("outside-lettering close-ups revoke cached halos and invented lines before 
     }else{
       assert.equal(saved.cleaned,partial,'Rejected output never overwrites saved pixels');assert.deepEqual(saved.pendingCleanRegions,[page.lineId]);assert.equal(saved.directorCleaning.regions[page.lineId],undefined);
       if(mode==='locked')assert.equal(operations.length,0);
+      if(mode==='wider') {
+        assert.equal(operations.filter(op=>op.task==='cleaning').length,2);
+        const attempts=sqlite.prepare("SELECT detail FROM director_events WHERE run_id=? AND kind='clean:request' AND json_extract(detail,'$.maskMode')='grown-lettering'").all(runId);
+        assert.equal(attempts.length,1,'do not repeat a rejected wider repaint for each editor variant');
+      }
     }
   });
 });
@@ -3286,7 +3345,7 @@ test("uncertain classification learns only relevant conventions and rechecks onl
       const result = normal(purpose, data);
       return {
         classifications: result.classifications.map((decision: any) =>
-          decision.lineId === page.lineId
+          decision.lineId === data.regions.find((r: any) => r.existingType === "lazy-test").id
             ? {
                 ...decision,
                 typeId: "lazy-test",
@@ -3313,7 +3372,7 @@ test("uncertain classification learns only relevant conventions and rechecks onl
       result.overview.pages[0].detail,
     );
     assert.equal(batches.length, 2);
-    assert.deepEqual(batches[1], [page.lineId]);
+    assert.deepEqual(batches[1], ["r1"]);
     const learning = requests
       .slice(start)
       .filter((request) => request.purpose === "learn-region-example");
@@ -3995,7 +4054,7 @@ test("invalid classification IDs are rejected by the request schema and correcte
       .find((request) => request.purpose === "classify-regions")!;
     assert.deepEqual(
       request.schema.properties.classifications.items.properties.lineId.enum,
-      [page.lineId],
+      ["r1"],
     );
     assert.equal(request.schema.properties.classifications.minItems, 1);
   } finally {
@@ -4018,7 +4077,7 @@ test('an empty Dialogue type ID gets a targeted correction before it can roll ba
     calls++;
     if(calls===2)assert.match(data.responseCorrection,/empty typeId is only valid.*two literal quote/);
     return {classifications:result.classifications.map((decision:any)=>({...decision,
-      typeId:decision.lineId===other?(calls===1?'':'\"\"'):'plain',referenceIds:[]}))};
+      typeId:decision.lineId===data.regions.find((r:any)=>r.english==='Yes').id?(calls===1?'':'\"\"'):'plain',referenceIds:[]}))};
   };
   try {
     const result=await runPage(page);
@@ -4084,7 +4143,7 @@ test("duplicate classification IDs receive one explicit correction, never positi
         return {
           classifications: result.classifications.map((decision: any) => ({
             ...decision,
-            lineId: page.lineId,
+            lineId: data.regions[0].id,
           })),
         };
       assert.match(data.responseCorrection, /without duplicates/);
@@ -4462,8 +4521,8 @@ test('a tall page is checked for coverage strip by strip, and a strip proposal l
   assert.ok(Math.abs(created!.h!-.1*last.height)<1e-6);
 });
 
-for (const outcome of ['refit','same box'] as const)
-test(`a box the Director says cuts lettering is ${outcome==='refit'?'redrawn by the Director, not the text detector':'a blocker when the Director cannot refit it'}`,async()=>{
+for (const outcome of ['refit','same box','oversized','unconfirmed'] as const)
+test(`Director overlay checks a clipped region: ${outcome}`,async()=>{
   const {checkRegionOverlay}=await import('../src/lib/server/directorAutomation');
   const {directorPolicy}=await import('../src/lib/director');
   const page=await seedChapter(`overlay-refit-${outcome.replace(' ','-')}`,42);
@@ -4480,7 +4539,7 @@ test(`a box the Director says cuts lettering is ${outcome==='refit'?'redrawn by 
     asked.push(purpose);
     if(purpose==='verify-region-overlay')
       // Cut at first; once redrawn the box is complete.
-      return {regions:[asked.filter(p=>p===purpose).length===1?{number:1,verdict:'cuts-lettering',reason:'The first two words lie past the left edge'}:{number:1,verdict:'complete',reason:'All the lettering is inside'}]};
+      return {regions:[outcome==='unconfirmed'||asked.filter(p=>p===purpose).length===1?{number:1,verdict:'cuts-lettering',reason:'The first two words lie past the left edge'}:{number:1,verdict:'complete',reason:'All the lettering is inside'}]};
     assert.equal(purpose,'refit-region-box');
     assert.match(system,/first two words lie past the left edge/);
     assert.equal(images.length,1);
@@ -4490,17 +4549,25 @@ test(`a box the Director says cuts lettering is ${outcome==='refit'?'redrawn by 
     const padX=Math.max(.2*log.reach,.1),padY=Math.max(.1*log.reach*1.5,.04);
     const closeLeft=Math.max(0,.5-padX),closeW=Math.min(1,.7+padX)-closeLeft,closeTop=Math.max(0,.4-padY),closeH=Math.min(1,.5+padY)-closeTop;
     const [cx,cy,cw,ch]=[(.5-closeLeft)/closeW,(.4-closeTop)/closeH,.2/closeW,.1/closeH];
+    // A tight line crosses the left edge but occupies only 18% of the old box.
+    if (outcome==='oversized'||outcome==='unconfirmed')
+      return {x:(.46-closeLeft)/closeW,y:cy,w:.16/closeW,h:.03/closeH};
     // The whole line is x .4-.7 of the page.
     return outcome==='refit'?{x:(.4-closeLeft)/closeW,y:cy,w:.3/closeW,h:ch}:{x:cx,y:cy,w:cw,h:ch};
   })as any;
   const run=()=>withDirector({runId,episodeId:page.episode.id,imageId:page.imageId},()=>checkRegionOverlay(ctx,page.imageId,call));
-  if(outcome==='same box') {
+  if(outcome==='same box'||outcome==='unconfirmed') {
     await assert.rejects(run(),/could not be refit/);
     assert.equal((sqlite.prepare("SELECT count(*) n FROM director_events WHERE run_id=? AND kind='region:fit-rejected'").get(runId) as any).n,2,'asked again with a wider close-up before giving up');
     return;
   }
   await run();
   const line=(await listLines(page.episode.id)).find(l=>l.id===page.lineId)!;
+  if (outcome==='oversized') {
+    assert.ok(Math.abs(line.x!-.46)<.01 && line.h!<.04);
+    assert.equal(asked.filter(p=>p==='verify-region-overlay').length,3,'preview before saving, then check saved geometry');
+    return;
+  }
   assert.ok(line.x!<.41&&line.x!+line.w!>.69,`refit to the whole line, got ${line.x}-${line.x!+line.w!}`);
   assert.equal(asked.filter(p=>p==='verify-region-overlay').length,2,'the redrawn box is judged again');
   const {fittedToLettering}=await import('../src/lib/server/directorAutomation');
@@ -4636,7 +4703,7 @@ for (const persistent of [false, true]) {
         result.overview.pages[0].state,
         persistent ? "unresolved" : "passed",
       );
-      assert.equal(checks, 2);
+      assert.equal(checks, persistent ? 3 : 2);
       assert.equal(
         listJobs(page.episode.id).filter((job) => job.kind === "page-proofread" && job.payload.mode === "critique")
           .length,
@@ -5127,12 +5194,17 @@ test('Director Localize Raw reads chapter pages in order, including regionless p
   setLocalizeModel(user, page.series, row.id);
   const upscaler = await localMaskFixture({ upscale: true });
   const originalFetch = globalThis.fetch;
-  let calls = 0;
+  let calls = 0, attempts = 0;
   const paidBefore = proofreaderRequests.length;
   globalThis.fetch = async (_url, init) => {
     const payload = JSON.parse(String(init?.body));
     assert.equal(payload.model, row.slug);
     assert.equal(payload.response_format, undefined);
+    if (++attempts <= 2) {
+      assert.match(payload.messages.at(-1).content[0].text, /Page 1/);
+      return new Response('data: [DONE]\n\n', {headers: {'content-type':'text/event-stream'}});
+    }
+    assert.equal(payload.messages.filter((m:any)=>m.role==='user' && JSON.stringify(m.content).includes('Page 1')).length,1);
     if (calls === 0) assert.match(payload.messages.at(-1).content[0].text, /Page 1/);
     else {
       assert.match(payload.messages.at(-1).content[0].text, /Page 2/);
@@ -5150,6 +5222,7 @@ test('Director Localize Raw reads chapter pages in order, including regionless p
       assert.equal(overview.pages.length, 2);
       for (const result of overview.pages) assert.equal(result.state, 'partial', result.detail);
     }
+    assert.equal(attempts, 4, 'two blanks retry the first page without repeating a saved turn');
     assert.equal(calls, 2);
     assert.equal(proofreaderRequests.length, paidBefore);
     const jobs = listJobs(page.episode.id).filter(j => j.kind === 'page-proofread');
@@ -5158,6 +5231,58 @@ test('Director Localize Raw reads chapter pages in order, including regionless p
     assert.equal(jobs[0].payload.method, 'localize');
     assert.equal(jobs[0].progress.critique, 'こんにちは | Hello');
   } finally { globalThis.fetch = originalFetch; upscaler.restore(); }
+});
+
+test("cleaning rechecks a question-mark-shaped weapon without repainting nearby dialogue", async () => {
+  const { cleanDirectorPage } = await import("../src/lib/server/directorCleaning");
+  const page = await seedChapter("cleaning-confirmed-artwork", 60);
+  const render = (raw: boolean) => sharp(Buffer.from(`<svg width="400" height="500">
+    <rect width="400" height="500" fill="white"/>
+    <path d="M220 380 V340 Q240 315 207 317" stroke="black" fill="none" stroke-width="5"/>
+    ${raw ? '<text x="120" y="200" font-size="36">HELLO</text><rect x="40" y="340" width="5" height="5"/>' : ""}
+    </svg>`)).png().toBuffer();
+  const raw = await storeAsset(await render(true)), cleaned = await storeAsset(await render(false));
+  const runId = createJob(page.episode.id, "director", {});
+  sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,18,'{}')")
+    .run(runId,page.episode.id,user.id,JSON.stringify(selected),JSON.stringify(selected),JSON.stringify([page.imageId]));
+  const doc = getDoc<PageData>(`page:${page.imageId}`, {});
+  const hook = { box: [.5,.6,.1,.1], evidence: "Proofreader: Not text. A hooked weapon." };
+  putDoc(page.episode.id, doc.id, { prepared: raw, cleaned, directorRemovedArtwork: [
+    { ...hook, runId },
+    { box: [.1,.65,.05,.05], evidence: "Changed pixels", runId },
+    { box: [.21,.21,.02,.02], evidence: "New active text region", runId },
+    { box: [.8,.6,.1,.1], evidence: "Previous page geometry", runId, raw: "old" },
+  ] }, doc.revision);
+  const region = getDoc<any>(`region:${page.lineId}`, {});
+  putDoc(page.episode.id, region.id, { ...region.data, detectionKind: "bubble" }, region.revision);
+  const ctx:any = {run:{id:runId,episode_id:page.episode.id,policy:"{}"},series:page.series,episode:page.episode,user,
+    signal:new AbortController().signal,authorize:async()=>{},imageOperation:async()=>{throw new Error("Must not repaint");}};
+  let whole = 0, local = 0;
+  const call = (async (purpose:string, _system:string, data:any, images:Buffer[]) => {
+    assert.equal(purpose, "inspect-cleaning");
+    if (data.scope === "whole-page") {
+      assert.deepEqual(data.removedArtwork, [hook]);
+      const pixels = await sharp(images[0]).removeAlpha().raw().toBuffer();
+      const pixel = (x:number, y:number) => pixels[(y * 400 + x) * 3];
+      assert.equal(pixel(220, 365), 0, "The handle outside the confirmed box must stay visible");
+      if (++whole === 1) {
+        assert.equal(pixel(220, 344), 0, "Review the whole artwork first");
+        return {safe:false, problem:"remaining-text", reason:"A question mark by the stakes", affectedLineIds:[page.lineId]};
+      }
+      assert.equal(pixel(220, 344), 128, "Only the confirmed detail is covered for the recheck");
+    } else {
+      assert.equal(data.method, "artwork-recheck");
+      assert.equal(data.regions[0].id, page.lineId);
+      local++;
+    }
+    return {safe:true, problem:"none", reason:"No text remains"};
+  }) as any;
+  await withDirector({runId,episodeId:page.episode.id,imageId:page.imageId},()=>cleanDirectorPage(ctx,page.imageId,call,0));
+  assert.deepEqual([whole, local], [2, 1]);
+  assert.equal(getDoc<PageData>(doc.id,{}).data.cleaned, cleaned, "Do not change the saved pixels");
+  assert.equal(cleanComplete(page.episode.id,page.imageId), true);
+  sqlite.prepare("UPDATE director_runs SET state='completed' WHERE id=?").run(runId);
+  updateJob(runId, "completed", {});
 });
 
 test("already-clean artwork with dense edges is checked before repainting and completes Clean", async (t) => {
@@ -5223,4 +5348,995 @@ test("already-clean artwork with dense edges is checked before repainting and co
     undoDirector({episodeId:page.episode.id,runId});
     assert.equal(getDoc<any>(doc.id,{}).data.cleanApproved,undefined,'Automatic completion remains undoable');
   });
+});
+
+test("replacement assets hide existing regions and block new Director boxes", async () => {
+  const page = await seedChapter("replacement-card", 11);
+  const { directorLines, captureDirectorPage } = await import("../src/lib/server/directorAssets");
+  const doc = getDoc<any>(`page:${page.imageId}`, {});
+  const hash = await storeAsset(
+    await sharp({ create: { width: 400, height: 260, channels: 3, background: "red" } })
+      .png()
+      .toBuffer(),
+  );
+  const card = {
+    id: "card",
+    assetId: "title",
+    name: "Title",
+    hash,
+    x: 200,
+    y: 130,
+    width: 400,
+    height: 260,
+    opacity: 1,
+    rotation: 0,
+  };
+  putDoc(page.episode.id, doc.id, { ...doc.data, placedAssets: [card] }, doc.revision);
+  assert.equal((await directorLines(page.episode.id)).length, 0);
+  const capture = await captureDirectorPage(page.series, page.episode, page.imageId, false);
+  assert.equal(capture.page.regions.length, 0);
+  const original = respond;
+  let scans = 0;
+  respond = (purpose, data) => {
+    if (purpose !== "inspect-region-coverage") return original(purpose, data);
+    scans++;
+    return {
+      regions: [
+        { x: 0.1, y: 0.04, w: 0.25, h: 0.1, source: "Title", uncertain: false },
+        { x: 0.1, y: 0.75, w: 0.25, h: 0.1, source: "Dialogue", uncertain: false },
+      ],
+    };
+  };
+  try {
+    await runPage(page, { tasks: ["regions"] });
+    assert.ok(scans > 0);
+    const lines = await listLines(page.episode.id);
+    assert.equal(lines.length, 2);
+    assert.equal(lines.find((l) => l.id === page.lineId)?.body, "Hello");
+    assert.ok(lines.some((l) => (l.y ?? 0) > 0.6));
+    const saved = getDoc<any>(doc.id, {});
+    putDoc(
+      page.episode.id,
+      doc.id,
+      { ...saved.data, placedAssets: [{ ...card, y: 250, height: 500 }] },
+      saved.revision,
+    );
+    const before = scans;
+    await runPage(page, { tasks: ["regions"] });
+    assert.equal(scans, before);
+  } finally {
+    respond = original;
+  }
+});
+
+for (const fill of [false, true])
+  test(`Director retries a touching remnant after ${fill ? "bubble fill" : "batch inpainting"} with a local LaMa Manga circle`, async () => {
+    const { cleanDirectorPage } = await import("../src/lib/server/directorCleaning");
+    const { readAsset } = await import("../src/lib/server/workflowStore");
+    await fixturePasses("lama-manga", ["inpaint"]);
+    const page = await seedChapter("circle-repair-" + fill, 12);
+    const render = (extra: string) =>
+      sharp(
+        Buffer.from(`<svg width="400" height="500"><rect width="400" height="500" fill="#aaa"/>
+    <rect x="45" y="98" width="270" height="200" rx="26" fill="white" stroke="black" stroke-width="4"/>${extra}</svg>`),
+      )
+        .png()
+        .toBuffer();
+    const glyph = '<path d="M150 100v18h12v-5h-7v-13z"/>';
+    const raw = await storeAsset(await render(glyph + '<rect x="180" y="170" width="30" height="20"/>'));
+    const partial = await storeAsset(await render(glyph));
+    const expected = await render("");
+    const doc = getDoc<any>(`page:${page.imageId}`, {});
+    putDoc(page.episode.id, doc.id, { prepared: raw, preparedAt: 1, cleanBase: raw }, doc.revision);
+    const region = getDoc<any>(`region:${page.lineId}`, {});
+    putDoc(page.episode.id, region.id, { ...region.data, detectionKind: "bubble" }, region.revision);
+    const runId = createJob(page.episode.id, "director", {});
+    const policy = directorPolicy({ tasks: [...ALL_DIRECTOR_TASKS], cleanMethod: "lama-manga" });
+    sqlite
+      .prepare(
+        "INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,2,?)",
+      )
+      .run(
+        runId,
+        page.episode.id,
+        user.id,
+        JSON.stringify(selected),
+        JSON.stringify(selected),
+        JSON.stringify([page.imageId]),
+        JSON.stringify(policy),
+      );
+    const white = await storeAsset(
+      await sharp({ create: { width: 400, height: 500, channels: 3, background: "white" } })
+        .png()
+        .toBuffer(),
+    );
+    let circles = 0;
+    const imageOperation = async (payload: any) => {
+      if (payload.cmd === "mask") return { artifact: white, result: { pixels: 600 } };
+      if (fill && payload.cmd === "bubble-fill") return { artifact: partial, result: {} };
+      assert.equal(payload.cmd, "clean");
+      if (fill) assert.ok(payload.touchUp, "Go directly from the partial fill to a circle");
+      if (!payload.touchUp) return { artifact: partial, result: {} };
+      assert.equal(payload.method, "lama-manga");
+      assert.deepEqual(await readFile(payload.path), await readAsset(partial));
+      circles++;
+      return { artifact: white, result: {} };
+    };
+    const call = async (purpose: string, _system: string, data: any) => {
+      if (purpose === "plan-balloon-fills")
+        return {
+          decisions: [
+            {
+              lineId: page.lineId,
+              plainBubble: fill,
+              eligible: false,
+              borderIntact: false,
+              borderCrossed: true,
+              interiorArtwork: false,
+              reason: "Touches edge",
+            },
+          ],
+        };
+      const safe = ["lama-manga-circles", "final-verification"].includes(data.method);
+      return {
+        safe,
+        problem: safe ? "none" : "remaining-text",
+        reason: "Check glyph",
+        affectedLineIds: safe ? [] : [page.lineId],
+      };
+    };
+    const ctx: any = {
+      run: {
+        id: runId,
+        episode_id: page.episode.id,
+        user_id: user.id,
+        model: JSON.stringify(selected),
+        policy: JSON.stringify(policy),
+      },
+      ...page,
+      user,
+      signal: new AbortController().signal,
+      authorize: async () => {},
+      imageOperation,
+    };
+    await withDirector({ runId, episodeId: page.episode.id, imageId: page.imageId }, () =>
+      cleanDirectorPage(ctx, page.imageId, call as any, 0),
+    );
+    assert.equal(circles, 1);
+    const saved = getDoc<any>(doc.id, {}).data;
+    const rgb = (bytes: Buffer) => sharp(bytes).removeAlpha().raw().toBuffer();
+    assert.deepEqual(await rgb(await readAsset(saved.cleaned)), await rgb(expected));
+  });
+
+test("Director splits a saved mask across two balloons before reusing coverage", async () => {
+  const { splitMergedDialogue } = await import("../src/lib/server/directorAutomation");
+  const page = await seedChapter("split-dialogue", 992);
+  const { imageId, lineId, episode } = page;
+  const runId = createJob(episode.id, "director", {});
+  sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,18,?)")
+    .run(runId,episode.id,user.id,JSON.stringify(selected),JSON.stringify(selected),JSON.stringify([imageId]),JSON.stringify(directorPolicy()));
+  const ctx:any = { run:{id:runId}, series:page.series, episode, user, signal:new AbortController().signal, authorize:async()=>{} };
+  const outputs = {
+    rtdetr: [
+      {cls:"bubble",score:.98,box:[0,0,190,190]},
+      {cls:"text_bubble",score:.97,box:[20,40,170,140]},
+      {cls:"bubble",score:.98,box:[180,300,400,500]},
+      {cls:"text_bubble",score:.97,box:[210,350,370,450]},
+    ],
+    "sam-ts-l":[{cls:"text",score:.8,box:[0,50,400,450]}],
+  };
+  sqlite.prepare("INSERT INTO detection_runs(id,series_id,episode_id,image_id,setup,width,height,outputs,fusion,created_at) VALUES(?,'s',?,?,'test',400,500,?,?,1)")
+    .run(runId,episode.id,imageId,JSON.stringify(outputs),JSON.stringify({rtdetrAlone:false}));
+  sqlite.prepare("INSERT INTO detection_regions(id,run_id,series_id,episode_id,image_id,line_id,x,y,w,h,kind,score,outcome,created_at) VALUES(?,?,'s',?,?,?,0,.1,1,.8,'free',.5,'placed',1)")
+    .run(lineId,runId,episode.id,imageId,lineId);
+  sqlite.prepare("UPDATE lines SET body=?,x=0,y=.1,w=1,h=.8 WHERE id=?").run("First\nSecond",lineId);
+  const doc = getDoc<any>("region:"+lineId,{});
+  const data = { ...doc.data, detectionKind:"free", detectionProvenance:{sources:["sam-ts-l"]} };
+  putDoc(episode.id,doc.id,{...data,locked:true},doc.revision);
+  await splitMergedDialogue(ctx,imageId);
+  const rows = () => sqlite.prepare("SELECT id,body,source,y FROM lines WHERE image_id=? ORDER BY sort_order").all(imageId) as any[];
+  assert.equal(rows().length,1);
+  putDoc(episode.id,doc.id,data,getDoc(doc.id,{}).revision);
+  await splitMergedDialogue(ctx,imageId);
+  await splitMergedDialogue(ctx,imageId);
+  assert.deepEqual(rows().map(r=>r.body),["First","Second"]);
+  assert.ok(rows()[0].y < .2 && rows()[1].y > .6);
+  assert.ok(rows().every(r=>!r.source && getDoc<any>("region:"+r.id,{}).data.bubbleBounds));
+});
+
+test("Director rejoins a detached glyph and preserves both readings in one balloon", async () => {
+  const { mergeBubbleFragments } = await import("../src/lib/server/directorAutomation");
+  const page = await seedChapter("merge-dialogue", 993);
+  const { imageId, lineId, episode } = page;
+  const runId = createJob(episode.id, "director", {});
+  sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,18,?)")
+    .run(runId,episode.id,user.id,JSON.stringify(selected),JSON.stringify(selected),JSON.stringify([imageId]),JSON.stringify(directorPolicy()));
+  const ctx:any = { run:{id:runId}, series:page.series, episode, user, signal:new AbortController().signal, authorize:async()=>{} };
+  const outputs = {
+    rtdetr: [
+      {cls:"bubble",score:.98,box:[10,10,390,290]},
+      {cls:"text_bubble",score:.97,box:[100,50,360,250]},
+    ],
+    "sam-ts-l":[{cls:"text",score:.8,box:[65,60,98,100]}],
+  };
+  const { composeDetections } = await import("../src/lib/server/detect");
+  const bubbleBounds = composeDetections(outputs as any,400,500)[0].bubble;
+  sqlite.prepare("INSERT INTO detection_runs(id,series_id,episode_id,image_id,setup,width,height,outputs,fusion,created_at) VALUES(?,'s',?,?,'test',400,500,?,'{}',1)")
+    .run(runId,episode.id,imageId,JSON.stringify(outputs));
+  sqlite.prepare("UPDATE lines SET body='Second!',source='둘',sort_order=1,x=.25,y=.1,w=.65,h=.4 WHERE id=?").run(lineId);
+  const glyph = lineId+"-glyph";
+  sqlite.prepare("INSERT INTO lines(id,episode_id,image_id,body,source,source_state,placed,x,y,w,h,sort_order,updated_at) VALUES(?,?,?,'First!','하나','read',1,.15,.1,.1,.11,0,1)")
+    .run(glyph,episode.id,imageId);
+  for (const id of [lineId,glyph]) {
+    sqlite.prepare("INSERT INTO detection_regions(id,run_id,series_id,episode_id,image_id,line_id,x,y,w,h,kind,score,outcome,created_at) SELECT ?,?,'s',?,?,id,x,y,w,h,'bubble',.5,'placed',1 FROM lines WHERE id=?")
+      .run(id,runId,episode.id,imageId,id);
+    const doc = getDoc<any>("region:"+id,{});
+    putDoc(episode.id,doc.id,{bubbleBounds,locked:id===glyph,detectionProvenance:{sources:[id===glyph?"sam-ts-l":"rtdetr"]}},doc.revision);
+  }
+  const rows = () => sqlite.prepare("SELECT id,body,source,x FROM lines WHERE image_id=?").all(imageId) as any[];
+  await mergeBubbleFragments(ctx,imageId);
+  assert.equal(rows().length,2);
+  const doc = getDoc<any>("region:"+glyph,{});
+  putDoc(episode.id,doc.id,{...doc.data,locked:false},doc.revision);
+  await mergeBubbleFragments(ctx,imageId);
+  await mergeBubbleFragments(ctx,imageId);
+  assert.deepEqual(rows().map(r=>[r.id,r.body,r.source]),[[lineId,"First! Second!","하나 둘"]]);
+  assert.ok(rows()[0].x < .17);
+  const change = sqlite.prepare("SELECT id FROM director_changes WHERE run_id=?").get(runId) as any;
+  undoDirectorChange(episode.id,change.id);
+  assert.equal(rows().length,2);
+});
+
+test("Director merges adjacent mask pieces only with a matching full line in the raw reading", async () => {
+  const { mergeBubbleFragments } = await import("../src/lib/server/directorAutomation");
+  const page = await seedChapter("merge-row", 994);
+  const { imageId, lineId, episode } = page;
+  const runId = createJob(episode.id, "director", {});
+  sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,18,?)")
+    .run(runId,episode.id,user.id,JSON.stringify(selected),JSON.stringify(selected),JSON.stringify([imageId]),JSON.stringify(directorPolicy()));
+  const ctx:any = { run:{id:runId}, series:page.series, episode, user, signal:new AbortController().signal, authorize:async()=>{} };
+  const examples = [
+    [["소리","SOUND!"],["소리","SOUND!"]],
+    [["하나","First"],["둘","second"],["셋","third"],["넷","fourth."]],
+    [["어디","WHERE?"],["어디야","WHERE?!"]],
+    [["안녕","Hi"],["안녕","Hi"]],
+  ];
+  sqlite.prepare("DELETE FROM lines WHERE id=?").run(lineId);
+  for (const [row,parts] of examples.entries()) {
+    for (const [i,[source,body]] of parts.entries()) {
+      const id = lineId+"-"+row+"-"+i;
+      sqlite.prepare("INSERT INTO lines(id,episode_id,image_id,body,source,source_state,placed,x,y,w,h,sort_order,updated_at) VALUES(?,?,?,?,?,'read',1,?,?,.12,.07,?,1)")
+        .run(id,episode.id,imageId,body,source,.1+i*.14,.1+row*.2,row*10+i);
+      putDoc(episode.id,"region:"+id,{detectionProvenance:{sources:["sam-ts-l"]}},0);
+    }
+  }
+  const rows = () => sqlite.prepare("SELECT body FROM lines WHERE image_id=? ORDER BY sort_order").pluck().all(imageId);
+  await mergeBubbleFragments(ctx,imageId);
+  assert.equal(rows().length,10);
+  await savedRawProofread(page,"소리\n하나 둘 셋 넷\n어디야?\n안녕\n안녕");
+  await mergeBubbleFragments(ctx,imageId);
+  assert.deepEqual(rows(),["SOUND!","First second third fourth.","WHERE?!","Hi","Hi"]);
+});
+
+test("Director combines stacked text in reading order within a single detected bubble", async () => {
+  const { mergeBubbleFragments } = await import("../src/lib/server/directorAutomation");
+  const page = await seedChapter("merge-stack", 995);
+  const { imageId, lineId, episode } = page;
+  const runId = createJob(episode.id, "director", {});
+  sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,18,?)")
+    .run(runId,episode.id,user.id,JSON.stringify(selected),JSON.stringify(selected),JSON.stringify([imageId]),JSON.stringify(directorPolicy()));
+  const ctx:any = { run:{id:runId}, series:page.series, episode, user, signal:new AbortController().signal, authorize:async()=>{} };
+  sqlite.prepare("DELETE FROM lines WHERE id=?").run(lineId);
+  for (const i of [2,0,3,1]) {
+    const id = lineId+"-"+i;
+    sqlite.prepare("INSERT INTO lines(id,episode_id,image_id,body,source,source_state,placed,x,y,w,h,sort_order,updated_at) VALUES(?,?,?,?,?,'read',1,.2,?,.3,.1,?,1)")
+      .run(id,episode.id,imageId,"Part"+i,"원"+i,.1+i*.2,i);
+    putDoc(episode.id,"region:"+id,{
+      detectionKind:"bubble", detectionProvenance:{sources:["rtdetr"]},
+      bubbleBounds:{x:.1,y:i===3?.65:.05,w:.5,h:i===3?.25:.58},
+    },0);
+  }
+  await mergeBubbleFragments(ctx,imageId);
+  await mergeBubbleFragments(ctx,imageId);
+  const rows = sqlite.prepare("SELECT body,source,h FROM lines WHERE image_id=? ORDER BY sort_order").all(imageId);
+  assert.deepEqual(rows,[{body:"Part0 Part1 Part2",source:"원0 원1 원2",h:.5},{body:"Part3",source:"원3",h:.1}]);
+});
+
+test("Director retries incomplete JSON from a looping model once with a correction", async () => {
+  const saved = globalThis.fetch;
+  const prompts: any[] = [];
+  globalThis.fetch = async (_, init) => {
+    const payload = JSON.parse(String(init?.body));
+    prompts.push(JSON.parse(payload.messages[1].content[0].text));
+    const content = prompts.length === 1
+      ? '{"lineId":"a6350d36-f584-4cf6-9070-4cf6-9070-4cf6-9070'
+      : '{"lineId":"r1"}';
+    return Response.json({ choices: [{ message: { content } }] });
+  };
+  try {
+    const { objectSchema, requiredString } = await import("../src/lib/server/directorModel");
+    const call = directorModel(selected, directorPolicy(), new AbortController().signal);
+    const result = await call("classify-regions", "Test", {}, [], objectSchema({ lineId: requiredString }));
+    assert.deepEqual(result, { lineId: "r1" });
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1].correction, /Model did not return JSON/);
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test("Director deletes an automatically hidden free-text copy inside its bubble and preserves the fitted keeper", async () => {
+  const { mergeBubbleFragments } = await import("../src/lib/server/directorAutomation");
+  const page = await seedChapter("hidden-copy", 996);
+  const { imageId, lineId, episode } = page;
+  const runId = createJob(episode.id, "director", {});
+  sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,18,?)")
+    .run(runId,episode.id,user.id,JSON.stringify(selected),JSON.stringify(selected),JSON.stringify([imageId]),JSON.stringify(directorPolicy()));
+  const ctx:any = { run:{id:runId}, series:page.series, episode, user, signal:new AbortController().signal, authorize:async()=>{} };
+  const copy = await populatedRenderingDuplicate(page);
+  const keeper = getDoc<any>("region:"+lineId,{});
+  putDoc(episode.id,keeper.id,{...keeper.data,bubbleBounds:{x:.1,y:.1,w:.7,h:.6},
+    detectionKind:"bubble",detectionProvenance:{sources:["rtdetr"]}},keeper.revision);
+  const original = getDoc<any>(keeper.id,{}).data;
+  const small = getDoc<any>("region:"+copy,{});
+  const hidden = {...small.data,detectionKind:"free",bubbleBounds:undefined,detectionProvenance:{sources:["sam-ts-l"]},
+    renderEnabled:false,directorRenderingReview:{duplicateOf:lineId,reviewed:false}};
+  sqlite.prepare("UPDATE lines SET body='Another translation' WHERE id=?").run(copy);
+  putDoc(episode.id,small.id,{...hidden,locked:true},small.revision);
+  await mergeBubbleFragments(ctx,imageId);
+  assert.equal((await listLines(episode.id)).length,2);
+  putDoc(episode.id,small.id,hidden,getDoc(small.id,{}).revision);
+  await mergeBubbleFragments(ctx,imageId);
+  const lines = await listLines(episode.id);
+  assert.deepEqual(lines.map(l=>[l.id,l.source,l.body]),[[lineId,"こんにちは","Hello"]]);
+  assert.deepEqual(getDoc(keeper.id,{}).data,original);
+  const change = sqlite.prepare("SELECT id FROM director_changes WHERE run_id=?").get(runId) as any;
+  undoDirectorChange(episode.id,change.id);
+  assert.equal((await listLines(episode.id)).length,2);
+});
+
+for (const stretched of [false,true]) test(stretched
+  ? "Director recovers both lobes when fusion stretches one box and the second text score is 0.81"
+  : "Director separates touching double balloons and preserves the exact text of both lobes", async () => {
+  const { splitMergedDialogue } = await import("../src/lib/server/directorAutomation");
+  const page = await seedChapter(stretched ? "split-stretched" : "split-joined", stretched ? 998 : 997);
+  const { imageId, lineId, episode } = page;
+  const runId = createJob(episode.id, "director", {});
+  sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,18,?)")
+    .run(runId,episode.id,user.id,JSON.stringify(selected),JSON.stringify(selected),JSON.stringify([imageId]),JSON.stringify(directorPolicy()));
+  const ctx:any = { run:{id:runId}, series:page.series, episode, user, signal:new AbortController().signal, authorize:async()=>{} };
+  const outputs = stretched ? {
+    rtdetr: [
+      {cls:"bubble",score:.95,box:[10,10,390,265]},
+      {cls:"text_bubble",score:.91,box:[35,95,360,260]},
+      {cls:"bubble",score:.89,box:[100,255,395,420]},
+      {cls:"text_bubble",score:.81,box:[160,265,330,370]},
+    ],
+    ctd:[{cls:"text",score:.81,box:[40,95,355,264]}],
+    "sam-ts-l":[{cls:"text",score:.8,box:[45,100,350,369]}],
+  } : {
+    rtdetr: [
+      {cls:"bubble",score:.98,box:[0,0,250,270]},
+      {cls:"text_bubble",score:.97,box:[20,40,170,140]},
+      {cls:"bubble",score:.98,box:[180,230,400,500]},
+      {cls:"text_bubble",score:.97,box:[210,350,370,450]},
+    ],
+    "sam-ts-l":[{cls:"text",score:.8,box:[0,50,400,450]}],
+  };
+  sqlite.prepare("INSERT INTO detection_runs(id,series_id,episode_id,image_id,setup,width,height,outputs,fusion,created_at) VALUES(?,'s',?,?,'test',400,500,?,?,1)")
+    .run(runId,episode.id,imageId,JSON.stringify(outputs),JSON.stringify({rtdetrAlone:false}));
+  sqlite.prepare("INSERT INTO detection_regions(id,run_id,series_id,episode_id,image_id,line_id,x,y,w,h,kind,score,outcome,created_at) VALUES(?,?,'s',?,?,?,0,.1,1,.8,'free',.5,'placed',1)")
+    .run(lineId,runId,episode.id,imageId,lineId);
+  sqlite.prepare("UPDATE lines SET source='하나 둘',body=?,x=0,y=.1,w=1,h=.8 WHERE id=?").run("First Second",lineId);
+  if (stretched) {
+    const { composeDetections } = await import("../src/lib/server/detect");
+    const [combined,second] = composeDetections(outputs as any,400,500,{rtdetrAlone:false});
+    assert.equal(combined.bubble,undefined);
+    assert.ok(combined.place.y + combined.place.h > second.place.y + second.place.h/2);
+    const {x,y,w,h} = combined.place;
+    sqlite.prepare("UPDATE lines SET x=?,y=?,w=?,h=? WHERE id=?").run(x,y,w,h,lineId);
+    sqlite.prepare("UPDATE detection_regions SET x=?,y=?,w=?,h=? WHERE line_id=?").run(x,y,w,h,lineId);
+  }
+  const doc = getDoc<any>("region:"+lineId,{});
+  const data = { ...doc.data, detectionKind:"free", detectionProvenance:{sources:["sam-ts-l"]} };
+  putDoc(episode.id,doc.id,{...data,locked:true},doc.revision);
+  await splitMergedDialogue(ctx,imageId);
+  const rows = () => sqlite.prepare("SELECT id,body,source,y FROM lines WHERE image_id=? ORDER BY sort_order").all(imageId) as any[];
+  assert.equal(rows().length,1);
+  putDoc(episode.id,doc.id,data,getDoc(doc.id,{}).revision);
+  await splitMergedDialogue(ctx,imageId,(async (_purpose:string,_system:string,_data:unknown,images:Buffer[]) => {
+    assert.equal(images.length,2);
+    for (const image of images) assert.ok((await sharp(image).metadata()).height! < 200);
+    return {firstSource:"하나",secondSource:"둘",firstEnglish:"First",secondEnglish:"Second"};
+  }) as any);
+  const { mergeBubbleFragments } = await import("../src/lib/server/directorAutomation");
+  await mergeBubbleFragments(ctx,imageId);
+  assert.deepEqual(rows().map(r=>r.body),["First","Second"]);
+  assert.ok(rows()[0].y < .2 && rows()[1].y > .5);
+  assert.deepEqual(rows().map(r=>r.source),["하나","둘"]);
+});
+
+test("checkRegionOverlay refit takes the union with the existing box so expanding one edge never shrinks another", async () => {
+  const { checkRegionOverlay } = await import("../src/lib/server/directorAutomation");
+  const { directorPolicy } = await import("../src/lib/director");
+  const page = await seedChapter("overlay-refit-union", 44);
+  // Original box covers x=.3..0.7, y=.2..0.5.
+  sqlite.prepare("UPDATE lines SET x=.3,y=.2,w=.4,h=.3 WHERE id=?").run(page.lineId);
+  const runId = createJob(page.episode.id, "director", {});
+  const policy = directorPolicy({ tasks: ["regions"] });
+  sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,19,?)")
+    .run(runId, page.episode.id, user.id, JSON.stringify(selected), JSON.stringify(selected), JSON.stringify([page.imageId]), JSON.stringify(policy));
+  const ctx: any = {
+    run: { id: runId, episode_id: page.episode.id, user_id: user.id, model: JSON.stringify(selected), proofreader: JSON.stringify(selected), policy: JSON.stringify(policy) },
+    series: page.series, episode: page.episode, user, signal: new AbortController().signal, authorize: async () => {},
+  };
+  let checks = 0;
+  const call = (async (purpose: string, _system: string, _data: any, _images: Buffer[], _schema: any, log: any) => {
+    if (purpose === "verify-region-overlay") {
+      checks++;
+      return { regions: [checks === 1 ? { number: 1, verdict: "cuts-lettering", reason: "Leftmost stroke crosses the left edge" } : { number: 1, verdict: "complete", reason: "All strokes inside" }] };
+    }
+    assert.equal(purpose, "refit-region-box");
+    const padX = Math.max(.4 * log.reach, .1), padY = Math.max(.3 * log.reach * 1.5, .04);
+    const closeLeft = Math.max(0, .3 - padX), closeW = Math.min(1, .7 + padX) - closeLeft;
+    const closeTop = Math.max(0, .2 - padY), closeH = Math.min(1, .5 + padY) - closeTop;
+    // Model expands left to x=.2 but mistakenly drops top edge y=.2 -> .28 and shrinks right edge .7 -> .62.
+    return { x: (.2 - closeLeft) / closeW, y: (.28 - closeTop) / closeH, w: .42 / closeW, h: .22 / closeH };
+  }) as any;
+  await withDirector({ runId, episodeId: page.episode.id, imageId: page.imageId }, () => checkRegionOverlay(ctx, page.imageId, call));
+  const line = (await listLines(page.episode.id)).find((l) => l.id === page.lineId)!;
+  assert.ok(line.x! <= .21, `expanded left edge, got x=${line.x}`);
+  assert.ok(line.y! <= .205, `preserved original top edge, got y=${line.y}`);
+  assert.ok(line.x! + line.w! >= .695, `preserved original right edge, got right=${line.x! + line.w!}`);
+});
+
+test("Director resamples automatic lettering colours when the cleaned artwork changes", async () => {
+  const page = await seedChapter("contrast-after-clean", 45);
+  const dark = await storeAsset(await sharp({
+    create: { width: 400, height: 500, channels: 3, background: "black" },
+  }).png().toBuffer());
+  const setArtwork = (cleaned: string) => {
+    const doc = getDoc<PageData>(`page:${page.imageId}`, {});
+    putDoc(page.episode.id, doc.id, { ...doc.data, cleaned }, doc.revision);
+  };
+  const region = () => getDoc<any>(`region:${page.lineId}`, {});
+  const initial = region();
+  putDoc(page.episode.id, initial.id, {
+    ...initial.data, style: { autoContrast: true, fill: "#ffffff", outlineWidth: 0, rotation: 7 },
+  }, initial.revision);
+  const fit = async () => {
+    const result = await runPage(page, { tasks: ["typeset"] });
+    assert.equal(result.overview.pages[0].state, "partial", result.overview.pages[0].detail);
+    return region();
+  };
+  setArtwork(dark);
+  const before = await fit();
+  assert.equal(before.data.layout.style.fill, "#ffffff");
+  assert.equal((await fit()).revision, before.revision, "unchanged artwork reuses the saved layout");
+  setArtwork(page.artwork);
+  const after = await fit();
+  assert.equal(after.data.style.fill, "#000000");
+  assert.equal(after.data.style.outline, "#ffffff");
+  assert.match(after.data.layout.svg, /fill="#000000"/);
+  assert.equal(after.data.style.rotation, 7);
+  assert.equal(after.data.styleFromSeries, true);
+  putDoc(page.episode.id, after.id, { ...after.data, locked: true }, after.revision);
+  const locked = region();
+  setArtwork(dark);
+  assert.equal((await fit()).revision, locked.revision, "a locked layout remains untouched");
+  putDoc(page.episode.id, locked.id, {
+    ...locked.data, locked: false, style: { ...locked.data.style, autoContrast: false, fill: "#123456" },
+  }, locked.revision);
+  assert.equal((await fit()).data.layout.style.fill, "#123456", "explicit colours are preserved");
+});
+
+test("typeset overflow at minimum size records a warning without blocking the page", async () => {
+  const { runAutomationPage } = await import("../src/lib/server/directorAutomation");
+  const { directorPolicy } = await import("../src/lib/director");
+  const page = await seedChapter("typeset-overflow-warning", 45);
+  // Tiny 16px-wide box with a long English string that cannot fit even at minSize.
+  sqlite.prepare("UPDATE lines SET x=.5,y=.5,w=.04,h=.03,body='THUNDEROUS EXPLOSION' WHERE id=?").run(page.lineId);
+  const reg = getDoc<any>(`region:${page.lineId}`, {});
+  putDoc(page.episode.id, reg.id, { ...reg.data, polygon: undefined }, reg.revision);
+  const runId = createJob(page.episode.id, "director", {});
+  const policy = directorPolicy({ tasks: ["typeset"] });
+  sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,19,?)")
+    .run(runId, page.episode.id, user.id, JSON.stringify(selected), JSON.stringify(selected), JSON.stringify([page.imageId]), JSON.stringify(policy));
+  const ctx: any = {
+    run: { id: runId, episode_id: page.episode.id, user_id: user.id, model: JSON.stringify(selected), proofreader: JSON.stringify(selected), policy: JSON.stringify(policy) },
+    series: page.series, episode: page.episode, user, signal: new AbortController().signal, authorize: async () => {},
+  };
+  const result = await withDirector({ runId, episodeId: page.episode.id, imageId: page.imageId }, () =>
+    runAutomationPage(ctx, page.imageId, { stages: ["typeset"] }),
+  );
+  assert.equal(result.halted, false, "overflow at minSize should not halt the page");
+  assert.ok(result.findings.some((f) => f.code === "overflow" && f.severity === "warning" && f.stage === "typeset"));
+});
+
+test("loadSeriesMemory honors options.limit when learning new examples for uncertain types", async () => {
+  const ref = await seedChapter("mem-limit-ref", 1);
+  const target = await seedChapter("mem-limit-target", 2);
+  for (let i = 0; i < 6; i++) {
+    const id = `mem-limit-line-${i}`;
+    sqlite.prepare("INSERT INTO lines(id,episode_id,image_id,source,body,line_type,source_state,status,placed,x,y,w,h,sort_order,updated_at,updated_by) VALUES(?,?,?,?,?,'plain','read','approved',1,.1,.1,.3,.1,?,1,'u')")
+      .run(id, ref.episode.id, ref.imageId, `안녕 ${i}`, `Hi ${i}`, i + 1);
+  }
+  const cfg = memorySettings("s");
+  saveMemorySettings("s", cfg.revision, { episodeIds: [...new Set([...cfg.data.episodeIds, ref.episode.id])] });
+  const call = directorModel(selected, directorPolicy(), new AbortController().signal);
+  const start = requests.filter((x) => x.purpose === "learn-region-example").length;
+  await loadSeriesMemory(target.series, target.episode, call, new AbortController().signal, { learnTypes: ["plain"], limit: 2 });
+  const learned = requests.filter((x) => x.purpose === "learn-region-example").length - start;
+  assert.ok(learned <= 2, `expected at most 2 new examples learned with limit=2, got ${learned}`);
+});
+
+test("a clipped second reading of the same balloon is suppressed only with visual confirmation", async () => {
+  const { checkRegionOverlay } = await import("../src/lib/server/directorAutomation");
+  const { directorPolicy } = await import("../src/lib/director");
+  const page = await seedChapter("clipped-copy", 51);
+  const keeper = page.lineId, copy = "loose-dialogue";
+  sqlite.prepare("UPDATE lines SET source='저 종소리는… 아침인가…????',body='The bell... Morning...????',line_type=?,x=.245,y=.114,w=.358,h=.068 WHERE id=?")
+    .run('""', keeper);
+  sqlite.prepare(`INSERT INTO lines(id,episode_id,image_id,body,line_type,status,placed,x,y,w,h,sort_order,updated_at,source,source_state)
+    VALUES(?,?,?,'A bell... Morning...',?,'needs_work',1,.315,.1205,.498,.191,1,1,'종소리는??? 아침인가...','read')`)
+    .run(copy,page.episode.id,page.imageId,'""');
+  for (const id of [keeper,copy]) {
+    const doc=getDoc<any>(`region:${id}`,{});
+    putDoc(page.episode.id,doc.id,{ detectionKind:id===keeper?'bubble':'unknown', detectionProvenance:{backend:'test'} },doc.revision);
+  }
+  const runId=createJob(page.episode.id,'director',{});
+  const policy=directorPolicy({tasks:['regions']});
+  sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,19,?)")
+    .run(runId,page.episode.id,user.id,JSON.stringify(selected),JSON.stringify(selected),JSON.stringify([page.imageId]),JSON.stringify(policy));
+  const ctx:any={run:{id:runId,episode_id:page.episode.id,user_id:user.id,model:JSON.stringify(selected),proofreader:JSON.stringify(selected),policy:JSON.stringify(policy)},
+    series:page.series,episode:page.episode,user,signal:new AbortController().signal,authorize:async()=>{}};
+  let confirmed=false, reviews=0;
+  const call=(async(purpose:string,_system:string,_data:any,images:Buffer[],_schema:any,log:any)=>{
+    if(purpose==='verify-region-overlay') return {regions:log.lineIds.map((id:string,index:number)=>({
+      number:index+1,verdict:id===keeper?'complete':'cuts-lettering',reason:'Left edge cuts the first character'}))};
+    if(purpose==='refit-region-box') return {x:.21,y:.15,w:.38,h:.11};
+    assert.equal(purpose,'verify-overlapping-dialogue');
+    assert.equal(images.length,2);
+    reviews++;
+    return {duplicate:confirmed,evidence:'One balloon with one utterance'};
+  }) as any;
+  const execute=()=>withDirector({runId,episodeId:page.episode.id,imageId:page.imageId},()=>checkRegionOverlay(ctx,page.imageId,call));
+  await assert.rejects(execute(),/could not be refit/);
+  assert.equal(reviews,1,"a wider refit must not repeat the same confirmation");
+  assert.equal(getDoc<any>(`region:${copy}`,{}).data.renderEnabled,undefined);
+  confirmed=true;
+  await execute();
+  const saved=getDoc<any>(`region:${copy}`,{}).data;
+  assert.equal(saved.renderEnabled,false);
+  assert.equal(saved.directorRenderingReview.duplicateOf,keeper);
+  assert.equal((await listLines(page.episode.id)).length,2,"the draft remains available to review");
+});
+
+test("the glossary fallback requires a unique exact source pair and a misapplied translation", async () => {
+  const { savedGlossaryCorrection }=await import('../src/lib/server/directorService');
+  const glossary=[{source:'달빛 바람 숲',translation:'Wind Wood'}];
+  const brief='**Title**\n- Original: 바람숲\n- English: **Wind Forest**';
+  assert.equal(savedGlossaryCorrection('바람숲','Wind Wood',glossary,brief),'Wind Forest');
+  assert.equal(savedGlossaryCorrection('달빛 바람 숲','Wind Wood',glossary,brief),undefined);
+  assert.equal(savedGlossaryCorrection('바람숲','Other name',glossary,brief),undefined);
+  assert.equal(savedGlossaryCorrection('바람숲','Wind Wood',glossary,brief+'\n- Original: 바람숲\n- English: Wind Grove'),undefined);
+});
+
+for (const [code, repair, detectionKind] of [
+  ["misplaced-render", "geometry", "free"],
+  ["duplicate_sfx", "render", undefined],
+] as const) {
+  test(`aligned crops verify ${code} before moving or hiding a real effect`, async () => {
+    const page = await seedChapter(`free-effect-${code}`, 52);
+    const doc = getDoc<any>(`region:${page.lineId}`, {});
+    putDoc(page.episode.id, doc.id, { ...doc.data, detectionKind }, doc.revision);
+    sqlite.prepare("UPDATE lines SET line_type='::',source='ドン',body='BANG!' WHERE id=?").run(page.lineId);
+    const normal = respond;
+    let checked = 0;
+    respond = (purpose, data) => {
+      if (purpose === "check-page") return { textChanges: false, findings: [{
+        lineId: page.lineId, code, repair, message: "Unexpected effect above the panel", evidence: "Above the border",
+      }] };
+      if (purpose === "verify-effect-placement") {
+        checked++;
+        return { matches: true, evidence: "Source and English are both above this border" };
+      }
+      return normal(purpose, data);
+    };
+    try {
+      const { runId } = await startDirector({ ...page, user, scope: "page", model: selected, tasks: ["typeset", "proof"] });
+      await waitRun(runId);
+      const result = await directorOverviewAsync(page.episode.id, runId);
+      assert.equal(checked, 1, result.pages[0].detail);
+      assert.equal(result.pages[0].findings.find(f => f.code === code)?.severity, "warning");
+      assert.equal(requests.filter(r => r.purpose === "verify-effect-placement").at(-1)?.imageCount, 2);
+      assert.notEqual(getDoc<any>(doc.id, {}).data.renderEnabled, false);
+    } finally { respond = normal; }
+  });
+}
+
+test("an empty free effect layout gets a wider centred shape without moving the source",async()=>{
+  const page=await seedChapter('free-effect-empty',53);
+  const doc=getDoc<any>(`region:${page.lineId}`,{});
+  putDoc(page.episode.id,doc.id,{...doc.data,detectionKind:'free',polygon:undefined,style:{minSize:6,padding:2}},doc.revision);
+  sqlite.prepare("UPDATE lines SET line_type='::',source='ドン',body='BOOM!',x=.45,y=.4,w=.04,h=.2 WHERE id=?").run(page.lineId);
+  const {runId}=await startDirector({...page,user,scope:'page',model:selected,tasks:['typeset']});
+  await waitRun(runId);
+  const layout=getDoc<any>(doc.id,{}).data.layout;
+  const result=await directorOverviewAsync(page.episode.id,runId);
+  assert.ok(layout?.rows.length,result.pages[0].detail);
+  assert.equal(layout.overflow,false);
+  assert.ok(result.events.some(e=>e.kind==='lettering:widened'));
+  assert.equal((await listLines(page.episode.id))[0].w,.04);
+});
+
+test("chapter consistency refits the saved proofreader title without translating it again", async () => {
+  const page = await seedChapter("chapter-title", 54);
+  const update = sqlite.prepare("UPDATE series SET glossary=? WHERE id=?");
+  update.run(JSON.stringify([{ source: "달빛 바람 숲", translation: "Wind Wood" }]), page.series.id);
+  const series = (await getSeries(page.series.id))!;
+  sqlite.prepare("UPDATE lines SET source='바람숲',body='Wind Wood' WHERE id=?").run(page.lineId);
+  const normal = respond;
+  let reviewed = false, retranslated = false;
+  proofreaderReply = mode => mode === "critique" ? "No visual defects." : "- Original: 바람숲\n- English: **Wind Forest**";
+  respond = (purpose, data) => {
+    if (purpose === "chapter-consistency") {
+      reviewed = true;
+      return { issues: [{ lineId: page.lineId, english: "", reason: "Glossary translation belongs to a different title." }] };
+    }
+    if (purpose === "correct-text") {
+      if (reviewed && data.phase !== "critique") retranslated = true;
+      return { textComplete: true, edits: [], reason: "No further changes.", sourceReviewLineIds: [] };
+    }
+    if (purpose === "check-page") return { textChanges: false, findings: [] };
+    return normal(purpose, data);
+  };
+  try {
+    const { runId } = await startDirector({ ...page, series, user, scope: "chapter", model: selected });
+    await waitRun(runId);
+    const result = await directorOverviewAsync(page.episode.id, runId);
+    assert.equal(result.pages[0].state, "passed", result.pages[0].detail);
+    assert.ok(reviewed);
+    assert.equal(retranslated, false);
+    assert.equal(result.events.filter(e=>e.kind==="proofreader:images" && e.detail.mode==="critique").length,1,
+      "chapter terminology rechecks must not send old pages back to the proofreader");
+    assert.equal((await listLines(page.episode.id))[0].body, "Wind Forest");
+    assert.ok(getDoc<any>(`region:${page.lineId}`, {}).data.layout?.rows.length);
+  } finally {
+    respond = normal;
+    update.run(JSON.stringify(page.series.glossary), page.series.id);
+    proofreaderReply = undefined;
+  }
+});
+
+test("issue review loads aligned previews and retries only the original chapter page", async () => {
+  const { directorIssues, directorIssuePreview, retryDirectorIssue } = await import("../src/lib/server/directorService");
+  const page = await seedChapter("issue-retry", 55);
+  sqlite.prepare(`INSERT INTO images(id,episode_id,filename,original_name,sort_order,width,height,created_at,updated_at,page_number,caption)
+    VALUES('issue-other',?,'missing.png','missing.png',1,100,100,1,1,2,'untouched')`).run(page.episode.id);
+  const normal = respond;
+  let checks = 0;
+  respond = (purpose, data) => {
+    if (purpose === "check-page") return {textChanges:false,findings:[]};
+    if (purpose !== "chapter-consistency") return normal(purpose, data);
+    checks++;
+    return { issues: checks===1 ? [{lineId:page.lineId,english:"",reason:"Review spelling"}] : [] };
+  };
+  try {
+    const {runId} = await startDirector({...page,user,scope:"chapter",model:selected,tasks:["typeset","proof"],imageIds:[page.imageId]});
+    await waitRun(runId);
+    const summary = directorIssues(page.episode.id);
+    assert.equal(summary.active,null);
+    assert.equal(summary.pages.length,1);
+    assert.equal(summary.pages[0].findings[0].code,"chapter-consistency");
+    assert.deepEqual(summary.pages[0].tasks,["typeset","proof"]);
+    assert.equal(summary.pages[0].model,selected.model);
+    assert.ok(!("events" in summary));
+    const preview = await directorIssuePreview(page.series,page.episode,page.imageId,page.lineId);
+    const sizes = await Promise.all([preview.raw,preview.rendered].map(async src=>{
+      const {width,height} = await sharp(Buffer.from(src.split(",")[1],"base64")).metadata();
+      return [width,height];
+    }));
+    assert.deepEqual(sizes[0],sizes[1]);
+    await assert.rejects(directorIssuePreview(page.series,page.episode,page.imageId,"removed"),/unavailable/);
+    const retry = (id:string) => retryDirectorIssue(page.series,page.episode,user,page.imageId,id);
+    await assert.rejects(retry("old-run"),/result changed/);
+    const changeModel = sqlite.prepare("UPDATE director_runs SET model=? WHERE id=?");
+    changeModel.run(JSON.stringify({engine:"not-installed",model:"missing"}),runId);
+    await assert.rejects(retry(runId));
+    changeModel.run(JSON.stringify(selected),runId);
+    const started = await retry(runId);
+    assert.equal(directorIssues(page.episode.id).active?.id, started.runId);
+    await assert.rejects(retry(runId), /already running|result changed/);
+    assert.deepEqual(started.pageIds,[page.imageId]);
+    const rerun = await waitRun(started.runId);
+    assert.equal(rerun.state,"completed",rerun.message);
+    assert.equal(checks,2);
+    assert.deepEqual(JSON.parse(rerun.policy).tasks,["typeset","proof"]);
+    assert.deepEqual(directorIssues(page.episode.id).pages,[]);
+    assert.equal(sqlite.prepare("SELECT state FROM director_pages WHERE image_id='issue-other'").get(),undefined);
+    await assert.rejects(retry(runId),/result changed/);
+  } finally { respond = normal; }
+});
+
+test("empty localization pauses before later pages and resumes in raw then critique order with one thread", async () => {
+  const { setLocalizeModel } = await import("../src/lib/server/localizeRaw");
+  const { saveCapabilityResults } = await import("../src/lib/server/modelRegistryStore");
+  const page = await seedChapter("ordered-chat", 56);
+  const second = "ordered-chat-next";
+  sqlite.prepare(`INSERT INTO images(id,episode_id,filename,original_name,sort_order,width,height,created_at,updated_at,page_number)
+    SELECT ?,episode_id,filename,original_name,1,width,height,created_at,updated_at,2 FROM images WHERE id=?`).run(second,page.imageId);
+  sqlite.prepare(`INSERT INTO lines(id,episode_id,image_id,body,line_type,status,placed,x,y,w,h,sort_order,updated_at,updated_by,source,source_state)
+    VALUES('ordered-chat-other',?,?,'Hello','plain','none',1,.2,.2,.5,.3,0,1,'u','こんにちは','read')`).run(page.episode.id,second);
+  for (const [from,to] of [[`page:${page.imageId}`,`page:${second}`],[`region:${page.lineId}`,"region:ordered-chat-other"]])
+    putDoc(page.episode.id,to,getDoc<any>(from,{}).data,0);
+  const row = createLocalHttpRow({name:"Ordered chat",slug:"ordered-chat-reader"});
+  saveCapabilityResults(row.id, ["conversation","imageUnderstanding"].map(capability=>({
+    capability,operation:capability,ok:true,outcome:"passed",fingerprint:"fixture",at:Date.now(),
+  })) as any);
+  setLocalizeModel(user,page.series,row.id);
+  const {fitRegion} = await import("../src/lib/server/workflowService");
+  for (const id of [page.lineId, "ordered-chat-other"])
+    await fitRegion(page.series,page.episode,id,getDoc<any>("region:"+id,{}).revision);
+  const upscaler = await localMaskFixture({upscale:true});
+  const originalFetch = globalThis.fetch, normal = respond;
+  const pages:string[] = [];
+  respond = (purpose,data) => purpose==="check-page" ? {textChanges:false,findings:[]} : normal(purpose,data);
+  globalThis.fetch = async (url,init) => {
+    const payload = JSON.parse(String(init?.body||"{}"));
+    if (payload.model!==row.slug) return originalFetch(url,init);
+    const prompt = payload.messages.at(-1).content[0].text;
+    pages.push(prompt.includes("Page 1") ? "one" : "two");
+    assert.equal(payload.messages.filter((m:any)=>m.role==="user" && JSON.stringify(m.content).includes("ordered-chat, Page 1")).length,1);
+    const content = pages.length<=3 ? "" : "こんにちは | Hello";
+    return new Response(`data: ${JSON.stringify({choices:[{delta:{content}}]})}\n\ndata: [DONE]\n\n`,{headers:{"content-type":"text/event-stream"}});
+  };
+  try {
+    const {runId} = await startDirector({...page,user,scope:"chapter",model:selected,
+      policy:{tasks:["localize-raw","proof"],threads:1,repairCycles:1}});
+    const paused=await waitRun(runId);
+    assert.equal(paused.state,"paused",paused.message);
+    assert.match(paused.message,/Page 1.*three attempts/);
+    assert.deepEqual(pages,["one","one","one"]);
+    await resumeDirector({...page,user,runId});
+    const finished=await waitRun(runId);
+    assert.equal(finished.state,"completed",finished.message);
+    assert.equal((await directorOverviewAsync(page.episode.id,runId)).pages.filter(p=>p.state==="unresolved").length,0);
+    assert.deepEqual(pages,["one","one","one","one","two"]);
+    const sent = sqlite.prepare("SELECT image_id,detail FROM director_events WHERE run_id=? AND kind='proofreader:images' ORDER BY id").all(runId) as any[];
+    assert.deepEqual(sent.map(e=>[e.image_id,JSON.parse(e.detail).mode]),[
+      [page.imageId,"raw"],[page.imageId,"raw"],[page.imageId,"critique"],[second,"raw"],[second,"critique"],
+    ]);
+  } finally {globalThis.fetch=originalFetch;respond=normal;upscaler.restore();}
+});
+
+test("Director recovers on the third answer after a malformed HTTP body and an invalid region ID",async()=>{
+  const saved=globalThis.fetch;
+  const prompts:any[]=[];
+  globalThis.fetch=async (_url,init)=>{
+    const payload=JSON.parse(String(init?.body));
+    prompts.push(JSON.parse(payload.messages[1].content[0].text));
+    if(prompts.length===1) return new Response("{");
+    const lineId=prompts.length===2?"wrong":"target";
+    return Response.json({choices:[{message:{content:JSON.stringify({edits:[{lineId}]})}}]});
+  };
+  try {
+    const {objectSchema}=await import("../src/lib/server/directorModel");
+    const call=directorModel(selected,directorPolicy(),new AbortController().signal);
+    const schema=objectSchema({edits:{type:"array",items:objectSchema({lineId:{type:"string",enum:["target"]}})}});
+    assert.deepEqual(await call("repair-ids","Test",{},[],schema),{edits:[{lineId:"target"}]});
+    assert.equal(prompts.length,3);
+    assert.match(prompts[2].correction,/edits.*target/);
+  } finally {globalThis.fetch=saved;}
+});
+
+test("an invalid evidence quote and wrong ID share the retry limit and reuse one critique", async () => {
+  const page = await seedChapter("mixed-response-errors",57);
+  const normal = respond;
+  let checks = 0;
+  respond = (purpose,data) => {
+    if (purpose!=="check-page") return normal(purpose,data);
+    checks++;
+    if (checks===2) assert.match(data.responseCorrection,/verbatim/);
+    if (checks===3) return {textChanges:false,findings:[]};
+    return {textChanges:false,findings:[{
+      code:"translation",lineId:checks===1?page.lineId:"unrelated",repair:"text",
+      message:"Incorrect wording",evidence:"The reviewer never said this",
+    }]};
+  };
+  try {
+    const {runId} = await startDirector({...page,user,scope:"page",model:selected,tasks:["typeset","proof"]});
+    await waitRun(runId);
+    const result = await directorOverviewAsync(page.episode.id,runId);
+    assert.equal(result.pages[0].state,"partial",result.pages[0].detail);
+    assert.equal(checks,3);
+    assert.equal(result.events.filter(e=>e.kind==="proofreader:images").length,1);
+    assert.deepEqual(result.events.filter(e=>e.kind==="retry").map(e=>e.detail.attempt),[2,3]);
+    assert.equal((await listLines(page.episode.id))[0].body,"Hello");
+  } finally { respond=normal; }
+});
+
+test("Director compares both crops before excluding a truncated machine reading and keeps its original OCR", async () => {
+  const page = await seedChapter("proofreader-fragment", 60);
+  const part = await addDubiousDetection(page);
+  sqlite.prepare("UPDATE lines SET x=.204,y=.21,w=.21,h=.27,source='こんにも',source_state='read' WHERE id=?").run(part);
+  for (const id of [page.lineId, part]) {
+    const doc = getDoc<any>(`region:${id}`, {});
+    putDoc(page.episode.id, doc.id, { ...doc.data, polygon: undefined, bubbleBounds: {x:.1,y:.1,w:.8,h:.6},
+      detectionProvenance: { backend: "fixture" } }, doc.revision);
+  }
+  await savedRawProofread(page, `Region ${page.lineId}: Original source: こんにちは; English: Hello`);
+  const normal = respond, start = proofreaderRequests.length;
+  proofreaderReply = (mode) => mode === "follow-up" ? "DUPLICATE" : "No changes needed.";
+  respond = (purpose, data) => {
+    if (purpose !== "correct-text") return normal(purpose, data);
+    assert.doesNotMatch(data.priorProofread, /DUPLICATE/, "a pair-specific answer cannot be reused as evidence about another region");
+    if (!data.regions.some((r: any) => r.id === part)) return normal(purpose, data);
+    return { textComplete: true, sourceReviewLineIds: [], reason: "A fragment of the other reading", edits: [],
+      exclusions: [{ lineId: part, verdict: "duplicate", duplicateOf: page.lineId, evidence: "こんにちは" }] };
+  };
+  try {
+    const { overview } = await runPage(page);
+    assert.equal(overview.pages[0].state, "passed", overview.pages[0].detail);
+    const follow = proofreaderRequests.slice(start).filter((request) => request.mode === "follow-up");
+    assert.equal(follow.length, 1);
+    assert.equal(follow[0].mode, "follow-up");
+    assert.equal(follow[0].imageCount, 3, "whole page and both raw crops");
+    assert.match(follow[0].prompt, /DUPLICATE/);
+    const saved = getDoc<any>(`region:${part}`, {}).data;
+    assert.equal(saved.renderEnabled, false);
+    assert.equal(saved.directorRenderingReview.duplicateOf, page.lineId);
+    assert.equal((await listLines(page.episode.id)).find((line) => line.id === part)?.source, "こんにも");
+  } finally { respond = normal; proofreaderReply = undefined; }
+});
+
+test("the duplicate verdict must be an affirmative answer, not a quote or a denial", async () => {
+  const { duplicateComparisonAnswer } = await import("../src/lib/server/directorAutomation");
+  assert.equal(duplicateComparisonAnswer(" **DUPLICATE**. "), true);
+  assert.equal(duplicateComparisonAnswer("Not a duplicate."), false);
+  assert.equal(duplicateComparisonAnswer("If so, reply with the single word DUPLICATE."), false);
+  assert.equal(duplicateComparisonAnswer("DUPLICATE? Uncertain."), false);
+});
+
+test("nested caption detections are compared before fitting, with independent guides when uncertain", async () => {
+  const { checkRegionOverlay } = await import("../src/lib/server/directorAutomation");
+  const { directorPolicy } = await import("../src/lib/director");
+  const page = await seedChapter("nested-caption", 61);
+  const part = await addDubiousDetection(page);
+  sqlite.prepare("UPDATE lines SET x=.07,y=.79,w=.88,h=.13,source='abcdef ghijk lmnop',body='' WHERE id=?").run(page.lineId);
+  sqlite.prepare("UPDATE lines SET x=.36,y=.795,w=.48,h=.117,source='cdef lmn',source_state='read',line_type='thought' WHERE id=?").run(part);
+  for (const id of [page.lineId, part]) {
+    const doc = getDoc<any>(`region:${id}`, {});
+    putDoc(page.episode.id, doc.id, { detectionKind: id === part ? "bubble" : "free", detectionProvenance: { backend: "fixture" } }, doc.revision);
+  }
+  const runId = createJob(page.episode.id, "director", {});
+  const policy = JSON.stringify(directorPolicy({ tasks: ["regions"] }));
+  sqlite.prepare("INSERT INTO director_runs(id,episode_id,user_id,scope,model,proofreader,state,page_ids,created_at,updated_at,version,policy) VALUES(?,?,?,'page',?,?,'running',?,1,1,19,?)")
+    .run(runId, page.episode.id, user.id, JSON.stringify(selected), JSON.stringify(selected), JSON.stringify([page.imageId]), policy);
+  const ctx: any = { run: { id: runId, policy }, series: page.series, episode: page.episode, user, signal: new AbortController().signal, authorize: async () => {} };
+  let confirmed = false;
+  const checked: string[] = [];
+  const call = (async (purpose: string, _system: string, _data: any, images: Buffer[], _schema: any, log: any) => {
+    if (purpose === "verify-overlapping-dialogue") {
+      assert.equal(images.length, 2);
+      checked.push("compare");
+      return { duplicate: confirmed, evidence: "The smaller crop is the middle of the same two rows." };
+    }
+    assert.equal(purpose, "verify-region-overlay");
+    assert.equal(log.lineIds.length, 1, "never stack confusing overlapping guides");
+    checked.push(log.lineIds[0]);
+    return { regions: [{ number: 1, verdict: "complete", reason: "All strokes inside." }] };
+  }) as any;
+  const execute = () => withDirector({ runId, episodeId: page.episode.id, imageId: page.imageId }, () => checkRegionOverlay(ctx, page.imageId, call));
+  await execute();
+  assert.deepEqual(checked, ["compare", page.lineId, part]);
+  assert.equal(getDoc<any>(`region:${part}`, {}).data.renderEnabled, undefined);
+  checked.length = 0;
+  sqlite.prepare("UPDATE lines SET source_by='manual' WHERE id=?").run(part);
+  confirmed = true;
+  await execute();
+  assert.deepEqual(checked, [page.lineId, part], "a manual reading cannot be suppressed");
+  checked.length = 0;
+  sqlite.prepare("UPDATE lines SET source_by='fixture' WHERE id=?").run(part);
+  await execute();
+  assert.deepEqual(checked, ["compare", page.lineId]);
+  assert.equal(getDoc<any>(`region:${part}`, {}).data.directorRenderingReview.duplicateOf, page.lineId);
+});
+
+test("QA resolves numbered proofreader citations and exact nonconsecutive lines, rejecting unsupported evidence", async () => {
+  const { critiqueEvidence } = await import("../src/lib/server/directorAutomation");
+  const lines = ["Final wording", "Bubble 1:", "The tide is turning.", "Bubble 2:", "Let's sail!"];
+  assert.equal(critiqueEvidence(lines, "[L5]"), lines[4]);
+  assert.equal(critiqueEvidence(lines, "[L8]"), undefined);
+  assert.equal(critiqueEvidence(lines, "Final wording\nBubble 2:\nLet's sail!"), "Final wording\n…\nBubble 2:\nLet's sail!");
+  assert.equal(critiqueEvidence(lines, "[L1] Final wording\n...\n[L5] Let's sail!"), "Final wording\n…\nLet's sail!");
+  assert.equal(critiqueEvidence(lines, "[L5] Let's run!"), undefined);
+  assert.equal(critiqueEvidence(lines, "[L5]\n[L3]"), undefined);
+  assert.equal(critiqueEvidence(lines, "Final wording\nBubble 2:\nLet's run!"), undefined);
+  assert.equal(critiqueEvidence(lines, "Let's sail!\nBubble 1:"), undefined);
+});
+
+for (const saved of [false, true]) {
+  test(`Director distributes a ${saved ? "previously duplicated" : "new combined"} translation without hiding dialogue`, async () => {
+    const page = await seedChapter(`distribute-${saved}`, 58);
+    const second = await addDubiousDetection(page, { separate: true });
+    const parts = ["LOOK HOW FAR", "WE'VE COME!"];
+    const sentence = parts.join(" ");
+    sqlite.prepare("UPDATE lines SET source='ここまで',source_state='read',body=? WHERE id=?")
+      .run(saved ? sentence : "This far!", second);
+    if (saved) sqlite.prepare("UPDATE lines SET body=? WHERE id=?").run(sentence, page.lineId);
+    const normal = respond;
+    let checks = 0, splits = 0;
+    const critique = `Final wording\nBubble 1:\nLook!\nBubble 2:\nThis far!\nCombine across both bubbles:\n${sentence}`;
+    proofreaderReply = mode => mode === "critique" ? critique :
+      `こんにちは | ${saved ? sentence : "Hello"}\nここまで | ${saved ? sentence : "This far!"}`;
+    respond = (purpose, data) => {
+      if (purpose === "check-page") {
+        if (++checks > 1) return { textChanges: false, findings: [] };
+        assert.match(data.critique, /\[L7\] LOOK HOW FAR/);
+        if (saved) return { textChanges: false, findings: [{
+          lineId: second, code: "duplicate-region", repair: "render",
+          message: "Hide the repeated translation", evidence: "The second line repeats the first",
+        }] };
+        return { textChanges: true, findings: [
+          { lineId: page.lineId, code: "translation", repair: "text", message: "Combine", evidence: "[L7]" },
+          { lineId: second, code: "translation", repair: "text", message: "Use the recommendation", evidence: "Final wording\nBubble 2:\nThis far!" },
+        ] };
+      }
+      if (purpose === "correct-text" && data.phase === "critique")
+        return { textComplete: true, sourceReviewLineIds: [], reason: "Combined translation",
+          edits: saved ? [] : [page.lineId, second].map(lineId => ({ lineId, source: null, english: sentence, reason: "Apply combined sentence" })) };
+      if (purpose === "split-dialogue") {
+        assert.deepEqual(data.bubbles.map((item:any) => item.id), [page.lineId, second]);
+        assert.equal(data.sentence, sentence);
+        if (++splits === 1) return { parts: ["LOOK", "WE'VE COME!"] };
+        assert.match(data.responseCorrection, /each word exactly once/);
+        return { parts };
+      }
+      return normal(purpose, data);
+    };
+    try {
+      const result = await runPage(page);
+      assert.equal(result.overview.pages[0].state, "passed", result.overview.pages[0].detail);
+      assert.equal(checks, 2);
+      assert.equal(splits, 2);
+      const lines = await listLines(page.episode.id);
+      assert.deepEqual(lines.map(line => line.body), parts);
+      for (const line of lines) assert.notEqual(getDoc<any>(`region:${line.id}`, {}).data.renderEnabled, false);
+      assert.equal(result.overview.events.filter(event => event.kind === "critique" && event.detail.mode === "critique").length, 1);
+    } finally {
+      respond = normal;
+      proofreaderReply = undefined;
+    }
+  });
+}
+
+test("missing English on an active region goes to lettering repair", async () => {
+  const page = await seedChapter("missing-render", 59);
+  const normal = respond;
+  let checks = 0, repairs = 0;
+  respond = (purpose, data) => {
+    if (purpose === "check-page" && ++checks === 1)
+      return { textChanges: false, findings: [{
+        lineId: page.lineId, code: "missing_english", repair: "render",
+        message: "Title blends into the background", evidence: "Title is unreadable",
+      }] };
+    if (purpose === "repair-lettering") {
+      repairs++;
+      return { needsGeometry: false, needsClassification: false, edits: [{
+        lineId: page.lineId, reason: "Make the title stand out", style: {
+          fontId: null, size: null, leading: null, padding: null, align: null, emphasis: null,
+          rotation: null, outlineWidth: 2, fill: null, outline: null,
+        },
+      }] };
+    }
+    return normal(purpose, data);
+  };
+  try {
+    const result = await runPage(page);
+    assert.equal(result.overview.pages[0].state, "passed", result.overview.pages[0].detail);
+    assert.equal(checks, 2);
+    assert.equal(repairs, 1);
+    assert.notEqual(getDoc<any>(`region:${page.lineId}`, {}).data.renderEnabled, false);
+  } finally { respond = normal; }
 });

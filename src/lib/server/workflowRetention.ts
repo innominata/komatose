@@ -38,8 +38,9 @@ export function compactCompletedChapter(db: Database.Database, episodeId: string
     pruneDirectorRuns(db, episodeId, 0);
     db.prepare('DELETE FROM director_pages WHERE episode_id=?').run(episodeId);
     db.prepare('DELETE FROM director_dismissals WHERE episode_id=?').run(episodeId);
-    db.prepare('DELETE FROM director_examples WHERE episode_id=?').run(episodeId);
-    // The memory asset registry otherwise pins examples whose source chapter is gone.
+    // Keep director_examples: completed chapters remain series-memory references, so
+    // deleting their learned examples here makes Director re-learn them on every run.
+    // Still prune orphaned memory assets whose examples were deleted elsewhere.
     const memory = db.prepare('SELECT data FROM director_examples WHERE series_id=? UNION ALL SELECT data FROM director_series WHERE series_id=?')
       .all(chapter.series_id, chapter.series_id) as { data: string }[];
     const memoryHashes = new Set(memory.flatMap(row => row.data.match(/[a-f0-9]{64}/g) ?? []));

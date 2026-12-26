@@ -27,7 +27,7 @@ const server = createServer((req, res) => {
     send({ choices: [{ delta: { reasoning_content: "hmm " } }] });
     send({ choices: [{ delta: { content: "Hello " } }] });
     send({ choices: [{ delta: { content: "there" } }] });
-    send({ choices: [], usage: { completion_tokens: 2 } });
+    send({ choices: [], usage: { prompt_tokens: 199999, completion_tokens: 2 } });
     res.end("data: [DONE]\n\n");
   });
 });
@@ -306,4 +306,36 @@ test('a message sent in chat also broadcasts its reply to other tabs', async () 
     assert.equal(chat.conversationSnapshot('u1', conversation.id)?.liveReply, undefined);
     assert.equal(chat.listMessages(conversation.id).filter(m => m.role === 'assistant').length, 1);
   } finally { unsubscribe(); }
+});
+
+test('localization hands off only above the model threshold and keeps archived replies separate', async () => {
+  const user = localizationUser;
+  const series = { ...localizationSeries, id: 'auto-compact' };
+  assert.equal(localize.compactThreshold('strata-3', { modelId: 'strata-3' }), 200000);
+  localize.setLocalizeModel(user, series, local.id);
+  localize.setLocalizeCompactionModel(user, series, lan.id);
+  const { conversation } = localize.localizeConversation(user, series);
+  const signal = new AbortController().signal;
+  const send = async (id: string) => {
+    const release = chat.lockConversation(id);
+    try { return await localize.localizeReply(user, id, 'Page', [], signal, series); }
+    finally { release(); }
+  };
+  assert.equal(localize.localizeSettings(user, series).compactAbove, 0);
+  assert.throws(() => localize.setCompactThreshold(user, series, local.id, -1));
+  localize.setCompactThreshold(user, series, local.id, 200001);
+  assert.equal((await send(conversation.id)).contextTokens, 200001);
+  assert.match(chat.listMessages(conversation.id).at(-1)!.stats, /200,001 context tokens/);
+  assert.equal(localize.localizeSettings(user, series).conversationId, conversation.id);
+  localize.setCompactThreshold(user, series, local.id, 200000);
+  assert.equal((await send(conversation.id)).critique, 'Hello there');
+  const next = localize.localizeConversation(user, series).conversation;
+  assert.notEqual(next.id, conversation.id);
+  assert.equal(requests.at(-1).model, lan.slug);
+  assert.match(chat.listMessages(next.id)[0].content, /handoff/);
+  await send(conversation.id);
+  assert.equal(localize.localizeSettings(user, series).conversationId, next.id);
+  localize.setCompactThreshold(user, series, local.id, 0);
+  await send(next.id);
+  assert.equal(localize.localizeSettings(user, series).conversationId, next.id);
 });

@@ -175,7 +175,9 @@ export async function readOcrConsensus(crop: Buffer, abort: AbortSignal,
     /** A reader whose spelling wins among agreeing readings, ahead of the Transcribe default. */
     prefer?: string;
     /** Lettering-mask silhouette, read as a second opinion for sound effects and disagreements. */
-    silhouette?: () => Promise<Buffer | undefined>; sfx?: boolean }): Promise<OcrConsensus> {
+    silhouette?: () => Promise<Buffer | undefined>; sfx?: boolean;
+    /** Skip per-region translation (e.g. when Director's raw proofreader will supply authoritative translations). */
+    skipTranslation?: boolean }): Promise<OcrConsensus> {
   const ids = transcriptionModelIds(modelIds);
   if (!ids.length) throw new WorkflowError(noModelError('transcribe').message, 503);
   const run = async (signal: AbortSignal) => {
@@ -218,6 +220,7 @@ export async function readOcrConsensus(crop: Buffer, abort: AbortSignal,
     const result = compareOcrReadings(readings, [...(hooks?.prefer ? [hooks.prefer] : []), effectiveDefault('transcribe')]);
     result.decision = await decideTranscription(crop, result.readings, signal, lang, hooks?.decider, hooks?.onDecide);
     if (result.decision) result.source = acceptedDecisionSource(result.decision);
+    if (hooks?.skipTranslation) return result;
     const translations = new Map<string, string>();
     let announced = false;
     for (const reading of result.readings) {

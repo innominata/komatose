@@ -2,16 +2,16 @@
   import { onMount } from 'svelte';
   let { apiBase }: { apiBase: string } = $props();
   type Model = { id: string; name: string; group: string };
-  type Settings = { modelId: string; compactionModelId: string; conversationId?: string; models: Model[]; compactionModels: Model[] };
+  type Settings = { compactAbove?: number; modelId: string; compactionModelId: string; conversationId?: string; models: Model[]; compactionModels: Model[] };
   let settings = $state<Settings>({ modelId: '', compactionModelId: '', models: [], compactionModels: [] });
   let busy = $state(false);
   let error = $state('');
   let notice = $state('');
-  async function load(action?: string, modelId?: string) {
+  async function load(action?: string, modelId?: string, tokens?: number) {
     busy = true; error = ''; notice = '';
     try {
       const response = await fetch(`${apiBase}/localize`, action ? {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, modelId }),
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, modelId, tokens }),
       } : undefined);
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || 'Could not load localization settings');
@@ -39,6 +39,12 @@
       {#each settings.compactionModels as model (model.id)}<option value={model.id}>{model.name} · {model.group}</option>{/each}
     </select>
   </label>
+  <label>Auto-compact above (tokens)
+    <input type="number" min="0" step="1" required value={settings.compactAbove ?? 0}
+      disabled={busy || !settings.modelId}
+      onchange={e => { if (e.currentTarget.reportValidity()) void load('threshold', settings.modelId, e.currentTarget.valueAsNumber); }} />
+  </label>
+  <p>Set 0 to turn this off. After each localization reply, the app checks the model’s reported total for the prompt, images and reply. This setting applies to the selected model in this series. Models without usage reports require manual compaction.</p>
   <p class="actions">
     {#if settings.conversationId}<a href={`/chat?conversation=${settings.conversationId}`} target="_blank" rel="noreferrer">Open proofreader chat</a>
     {:else}<button type="button" class="ed-btn" disabled={busy || !settings.modelId} onclick={() => void load('open')}>Create proofreader chat</button>{/if}
@@ -52,6 +58,6 @@
   section { max-width: 760px; }
   p { line-height: 1.6; }
   label { display: grid; gap: 8px; margin-block: 16px; }
-  select { padding: 10px; color: var(--hud-text); background: var(--hud-input-bg); border: 1px solid var(--hud-line); border-radius: 6px; }
+  select, input { padding: 10px; color: var(--hud-text); background: var(--hud-input-bg); border: 1px solid var(--hud-line); border-radius: 6px; }
   .actions { display: flex; align-items: center; gap: 16px; }
 </style>

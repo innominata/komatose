@@ -43,6 +43,22 @@ test("a dismissed warning stays hidden until its content changes", () => {
   assert.throws(() => dismissDirectorWarning("e", "p1", "missing"), /not found/);
 });
 
+test("issue list links saved stage errors to each affected region without rewriting the log", async () => {
+  const {directorIssues} = await import("../src/lib/server/directorService");
+  const findings = [
+    {...blocker, message:"Region one: text needs review"},
+    {...blocker, stage:"translate",message:"2 regions could not be resolved from the saved proofread: two, three. Left for review."},
+    {...blocker, stage:"clean",message:"Cleaning still needs attention in regions: four, five. Verified regions were saved."},
+    {...blocker, stage:"read",message:"2 region boxes cut off lettering and could not be refit; fix them by hand or run again: six: left edge; seven: top edge"},
+    blocker, warning,
+  ];
+  sqlite.prepare("UPDATE director_pages SET findings=? WHERE image_id='p1'").run(JSON.stringify(findings));
+  const issues = directorIssues("e").pages[0].findings;
+  assert.deepEqual(issues.map(f=>f.lineId),["one","two","three","four","five","six","seven",undefined]);
+  assert.equal(issues[6].message,"Region clips lettering. top edge");
+  assert.deepEqual(directorOverview("e").pages[0].findings,findings.slice(0,-1));
+});
+
 test("resetting a page forgets its cached stages so the next run redoes them", () => {
   sqlite.prepare("INSERT INTO director_stages(run_id,image_id,stage,state,attempts,input,output,updated_at) VALUES('r','p1','read','passed',1,'f','f',1)").run();
   resetDirectorPage("e", "p1");
@@ -50,4 +66,18 @@ test("resetting a page forgets its cached stages so the next run redoes them", (
   assert.equal(directorOverview("e").pages[0].state, "pending");
   sqlite.prepare("UPDATE director_runs SET state='running' WHERE id='r'").run();
   assert.throws(() => resetDirectorPage("e", "p1"), /Pause Director/);
+});
+
+test("Director counts either raw reader as one task and passes both full selections", async () => {
+  const { ALL_DIRECTOR_TASKS, DIRECTOR_TASK_COUNT, directorTaskCount, directorPolicy,
+    directorTaskStages, fullDirectorTasks } = await import("../src/lib/director");
+  assert.equal(DIRECTOR_TASK_COUNT, ALL_DIRECTOR_TASKS.length - 1);
+  for (const omitted of ["request-raw", "localize-raw"]) {
+    const { tasks } = directorPolicy({ tasks: ALL_DIRECTOR_TASKS.filter(task => task !== omitted) });
+    assert.equal(directorTaskCount(tasks), DIRECTOR_TASK_COUNT);
+    assert.ok(directorTaskStages(tasks).has("raw-proofread"));
+    assert.equal(directorPageOutcome([], fullDirectorTasks(tasks)).state, "passed");
+    assert.equal(directorPageOutcome([blocker], fullDirectorTasks(tasks)).state, "unresolved");
+    assert.equal(directorPageOutcome([], fullDirectorTasks(tasks.filter(t => t !== "proofread-raw"))).state, "partial");
+  }
 });

@@ -1,6 +1,6 @@
 import { memoryOverview, saveMemorySettings } from '$lib/server/directorMemory';
 import { json } from '@sveltejs/kit';
-import { directorOverviewAsync, directorPreflight, directorWarnings, dismissDirectorWarning, resetDirectorPage, resumeDirector, startDirector, stopDirector, undoDirector } from '$lib/server/directorService';
+import { directorIssues, directorIssuePreview, retryDirectorIssue, directorOverviewAsync, directorPreflight, directorWarnings, dismissDirectorWarning, resetDirectorPage, resumeDirector, startDirector, stopDirector, undoDirector } from '$lib/server/directorService';
 import { fail, messageOf, requireEdit, requireEpisodeAccess, requireFullAi, requireUser, statusOf } from '$lib/server/http';
 import type { RequestHandler } from './$types';
 
@@ -9,6 +9,9 @@ export const GET: RequestHandler = async ({locals,params,url}) => {
     const user=requireUser(locals.user);
     const {series,episode}=await requireEpisodeAccess(user,params.eid);
     requireEdit(user);
+    if(url.searchParams.has('issues')) return json(directorIssues(episode.id),{headers:{'cache-control':'no-store'}});
+    if(url.searchParams.has('issuePreview')) return json(await directorIssuePreview(series,episode,
+      url.searchParams.get('issuePreview') || '',url.searchParams.get('lineId') || ''),{headers:{'cache-control':'no-store'}});
     if(url.searchParams.has('memory')) return json(await memoryOverview(series.id,episode));
     const warningsFor=url.searchParams.get('warnings');
     if(warningsFor) return json({warnings:directorWarnings(episode.id,warningsFor)});
@@ -22,6 +25,10 @@ export const POST: RequestHandler = async ({locals,params,request}) => {
     const {series,episode}=await requireEpisodeAccess(user,params.eid);
     requireEdit(user);
     const body=await request.json();
+    if(body.action==='retry-issue') {
+      requireFullAi(user);
+      return json(await retryDirectorIssue(series,episode,user,String(body.imageId||''),String(body.runId||'')),{status:202});
+    }
     if(body.action==='preflight') return json(await directorPreflight(series,episode,user,body.model,body.policy));
     if(body.action==='memory') { requireFullAi(user); return json(saveMemorySettings(series.id,body.revision,body.data,body.rebuild===true)); }
     if (body.action==='start' || body.action==='retry-blocked') {

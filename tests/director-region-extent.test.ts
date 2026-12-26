@@ -8,7 +8,7 @@ import sharp from "sharp";
 process.env.SCAN_ROOT = await mkdtemp(join(tmpdir(), "scan-region-extent-"));
 process.env.DATABASE_URL = join(process.env.SCAN_ROOT, "data/test.db");
 
-const { unboxedFrom, extendClippedRegions, relocateEmptyRegions, letteringInBox, textBlocks, containedFragments } = await import("../src/lib/server/directorAutomation");
+const { isPlacementFinding, placementAnchor, unboxedFrom, extendClippedRegions, relocateEmptyRegions, letteringInBox, textBlocks, containedFragments } = await import("../src/lib/server/directorAutomation");
 const { getDoc, putDoc, storeAsset } = await import("../src/lib/server/workflowStore");
 const save = (id: string, data: unknown) => putDoc(null, id, data, getDoc(id, {}).revision);
 
@@ -202,4 +202,40 @@ test("lettering a raw proofread lists as unboxed is read from its reply, and not
   ]);
   assert.deepEqual(unboxedFrom("[1] 안녕 | Hello"), []);
   assert.deepEqual(unboxedFrom(undefined), []);
+});
+
+test("closely stacked text from the other lobe of a double balloon stays separate", () => {
+  const upper = { x: .2, y: .2, w: .4, h: .1 };
+  const lower = { ...upper, y: .31 };
+  assert.deepEqual(textBlocks([upper,lower]), [[0,1]]);
+  assert.deepEqual(textBlocks([upper,{...lower,separateLobe:true}]), [[0],[1]]);
+});
+
+test("placement repair separates balloon lettering from an adjacent effect and anchors detached free text", async () => {
+  const mask = await maskAsset([[100, 180, 200, 60], [180, 275, 130, 80], [700, 60, 80, 50]]);
+  save("page:placements", { prepared: mask });
+  const ctx: any = { run: { id: "placements", policy: "{}" }, signal: new AbortController().signal,
+    imageOperation: async () => ({ artifact: mask }) };
+  const dialogue = await placementAnchor(ctx, "placements",
+    { x: .09, y: .16, w: .42, h: .22 }, { x: .03, y: .19, w: .18, h: .14 }, true, "balloon");
+  assert.ok(dialogue && dialogue.x < .1 && dialogue.x + dialogue.w > .3 && dialogue.y + dialogue.h < .27);
+  const effect = await placementAnchor(ctx, "placements",
+    { x: .68, y: .05, w: .12, h: .08 }, { x: .66, y: .16, w: .14, h: .09 }, false, "effect");
+  assert.ok(effect && effect.y < .06 && effect.y + effect.h < .14);
+  const ambiguous = await placementAnchor(ctx, "placements",
+    { x: .09, y: .16, w: .42, h: .22 }, { x: .08, y: .15, w: .3, h: .24 }, true, "ambiguous");
+  assert.equal(ambiguous, undefined, "do not choose between equally plausible groups");
+  const raw=await sharp({create:{width:SIZE,height:SIZE,channels:3,background:'white'}}).png().toBuffer();
+  const reviewed = await placementAnchor(ctx, "placements",
+    { x: .09, y: .16, w: .42, h: .22 }, { x: .08, y: .15, w: .3, h: .24 }, true, "reviewed",
+    { raw, source: "Dialogue", call: (async (purpose:string,_system:string,_data:unknown,images:Buffer[])=>{
+      assert.equal(purpose,'locate-balloon-lettering');
+      assert.equal(images.length,3);
+      return {choice:1,reason:'First group contains the complete dialogue'};
+    }) as any });
+  assert.ok(reviewed && reviewed.y + reviewed.h < .27);
+  assert.ok(isPlacementFinding({code:'text-outside-balloon',repair:'geometry'}));
+  assert.ok(isPlacementFinding({code:'misplaced_render',repair:'render'}));
+  assert.ok(!isPlacementFinding({code:'cleaning-mask',repair:'geometry'}));
+
 });

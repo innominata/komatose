@@ -1,6 +1,6 @@
-import { EXPORT_DOCUMENTS, type ExportDocument, type ExportDocumentId } from '../exportDocuments';
+import { GLOSSARY_DOCUMENTS, EXPORT_DOCUMENTS, type ExportDocument, type ExportDocumentId } from '../exportDocuments';
 import { activeRegionKinds, regionKindLabel } from '../regionCatalog';
-import type { LineRow } from '../types';
+import type { GlossaryTerm, LineRow } from '../types';
 import { workCredit } from '../workCredit';
 import { characterLabel, resolveCharacter } from '../characters';
 import type { FittedLayout, Preferences, WorkflowDoc } from '../workflow';
@@ -105,7 +105,19 @@ export function exportFontManifest(snapshots: ExportSnapshot[]) {
 }
 
 /** Shared by the direct viewer/download and ZIP exports. No image rendering. */
-export function exportDocument(snapshots: ExportSnapshot[], id: ExportDocumentId, scriptOptions: boolean | ScriptExportOptions = true): ExportDocument {
+type GlossaryFile = (typeof GLOSSARY_DOCUMENTS)[number];
+
+export function glossaryDocument(terms: GlossaryTerm[], file: GlossaryFile): ExportDocument {
+  const cell = (value: string) => value.replace(/[\t\r\n]+/g, ' ').replace(/^(\s*[=+@-])/, "'$1");
+  const text = file.id === 'glossary.json'
+    ? JSON.stringify(terms, null, 2)
+    : ['Source\tTranslation\tKind\tAliases\tNotes', ...terms.map(term =>
+        [term.source, term.translation, term.kind || 'term', term.aliases?.join(', ') || '', term.notes || '']
+          .map(cell).join('\t'))].join('\n');
+  return { filename: file.id, mime: file.mime, text };
+}
+
+export function exportDocument(snapshots: ExportSnapshot[], id: Exclude<ExportDocumentId, GlossaryFile['id']>, scriptOptions: boolean | ScriptExportOptions = true): ExportDocument {
   const definition = EXPORT_DOCUMENTS.find(file => file.id === id)!;
   let text: string;
   let filename: string = id;

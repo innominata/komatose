@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { EXPORT_DOCUMENTS, type ExportDocument, type ExportDocumentId } from '$lib/exportDocuments';
+  import { GLOSSARY_DOCUMENTS, EXPORT_DOCUMENTS, type ExportDocument, type ExportDocumentId } from '$lib/exportDocuments';
 
   let { seriesId, episodeId }: { seriesId: string; episodeId: string } = $props();
   let chapters = $state<{ id: string; title: string }[]>([]);
@@ -21,6 +21,8 @@
   let generation = 0;
   const isScript = $derived(file === 'bilingual.txt' || file === 'english.txt');
   const allCompleted = $derived(file === 'typeset-script.txt');
+  const glossary = $derived(GLOSSARY_DOCUMENTS.some(option => option.id === file));
+  const needsSelection = $derived(!glossary && !allCompleted && !selected.length);
   const endpoint = $derived(`/api/series/${encodeURIComponent(seriesId)}/export-documents`);
 
   async function responseJson(response: Response) {
@@ -35,7 +37,7 @@
     selectText = false;
     error = '';
     document = null;
-    if (!allCompleted && !selected.length) { loading = false; return; }
+    if (needsSelection) { loading = false; return; }
     controller = new AbortController();
     loading = true;
     try {
@@ -97,7 +99,7 @@
   <header>
     <div><h3><i class="bi bi-file-earmark-text" aria-hidden="true"></i> Scripts &amp; metadata</h3>
       <p>Read, copy, or download saved text. Select several chapters for one proofreading script.</p></div>
-    <button type="button" disabled={loading || (!allCompleted && !selected.length)} onclick={() => load()} title="Reload the latest saved content"><i class="bi bi-arrow-clockwise" aria-hidden="true"></i> Refresh</button>
+    <button type="button" disabled={loading || (needsSelection)} onclick={() => load()} title="Reload the latest saved content"><i class="bi bi-arrow-clockwise" aria-hidden="true"></i> Refresh</button>
   </header>
   <div class="document-controls">
     <label>File<select value={file} onchange={e => { file = e.currentTarget.value as ExportDocumentId; void load(); }} disabled={!chapters.length}>
@@ -109,7 +111,9 @@
     <button type="button" disabled={!document || loading} onclick={copy}>{copied ? 'Copied' : 'Copy'}</button>
     <button type="button" disabled={!document || loading} onclick={download}>Download file</button>
   </div>
-  {#if allCompleted}
+  {#if glossary}
+    <p>Includes saved terms and characters from the entire series. Choose TSV for spreadsheets or JSON for all saved details.</p>
+  {:else if allCompleted}
     <p>Includes all chapters with every page marked complete in Translate, Review, Clean, and Typeset. Each page lists Korean and Typeset English in tab-separated rows, with line breaks replaced by spaces.</p>
   {:else}
   <details>
@@ -128,7 +132,7 @@
   {#if error}<p role="alert" class="error">{error}</p>{/if}
   {#if selectText}<p role="status">Text selected. Press Ctrl+C (or ⌘C) to copy.</p>{/if}
   <div class="file-status" role="status">
-    {#if loading}Loading saved content…{:else if document}{document.filename} · {chapterCount} chapter{chapterCount === 1 ? '' : 's'} · {document.text.length.toLocaleString()} characters{:else if !allCompleted && !selected.length}Select a chapter to view its files.{/if}
+    {#if loading}Loading saved content…{:else if document}{document.filename} · {#if !glossary}{chapterCount} chapter{chapterCount === 1 ? '' : 's'} · {/if}{document.text.length.toLocaleString()} characters{:else if needsSelection}Select a chapter to view its files.{/if}
   </div>
   <textarea bind:this={viewer} readonly value={document?.text ?? ''} aria-label="Metadata file contents" aria-busy={loading} spellcheck="false" wrap="soft"></textarea>
 </section>

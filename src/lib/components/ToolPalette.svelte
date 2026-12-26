@@ -8,6 +8,7 @@
     | "reorder"
     | "style-brush"
     | "assign-character"
+    | "type-brush"
     | "delete-region"
     | "brush"
     | "erase"
@@ -41,6 +42,7 @@
 
   const ALL: Record<PaletteId, ToolDef> = {
     'assign-character': { id: 'assign-character', icon: 'bi-person-badge', title: 'Assign character' },
+    'type-brush': { id: 'type-brush', icon: 'bi-brush', title: 'Region type brush' },
     'delete-region': { id: 'delete-region', icon: 'bi-x-square', title: 'Delete regions by clicking them' },
     select: { id: "select", icon: "bi-cursor", title: "Select (V)", key: "V" },
     region: {
@@ -176,8 +178,8 @@
       ];
     if (step === "Translate" || step === "Review")
       return canEdit
-        ? [ALL.select, ALL.region, ALL.reorder, ...(step === 'Review' ? [ALL['assign-character'], ALL['delete-region']] : []), ALL["read-area"], ALL.censor, zoom]
-        : [ALL.select, zoom];
+        ? [ALL.select, ALL.region, ALL.reorder, ...(step === 'Review' ? [ALL['assign-character'], ALL['type-brush'], ALL['delete-region']] : []), ALL["read-area"], ALL.censor, zoom]
+        : [ALL.select, ...(step === 'Review' && canClean ? [ALL['type-brush']] : []), zoom];
     if (step === "Clean")
       return canClean
         ? [

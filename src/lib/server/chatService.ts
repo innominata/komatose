@@ -202,7 +202,7 @@ export type ChatEvent =
 export async function runChat(opts: {
   row: ModelRow; vision: boolean; system: string; history: ChatMessageRow[];
   signal: AbortSignal; emit: (event: ChatEvent) => void;
-}): Promise<{ content: string; reasoning: string; stats: string }> {
+}): Promise<{ content: string; reasoning: string; stats: string; contextTokens?: number }> {
   const { row, signal, emit } = opts;
   let messages = await toOutgoing(opts.system, opts.history, opts.vision);
   if (row.access === "cli") return runCli(opts, messages);
@@ -232,7 +232,7 @@ export async function runChat(opts: {
     });
     if (!res.ok || !res.body) throw new Error(`${row.name} replied ${res.status}: ${redactSecret(await res.text().catch(() => ""), config.apiKey).slice(0, 400)}`);
     const reader = res.body.getReader(), decoder = new TextDecoder();
-    let buffer = "", usage: { completion_tokens?: number; prompt_tokens?: number } | undefined, timings: { predicted_per_second?: number } | undefined;
+    let buffer = "", usage: { completion_tokens?: number; prompt_tokens?: number; total_tokens?: number } | undefined, timings: { predicted_per_second?: number } | undefined;
     try {
       for (;;) {
         const { done, value } = await reader.read();
@@ -263,7 +263,9 @@ export async function runChat(opts: {
     const tokens = usage?.completion_tokens;
     stats = [tokens != null ? `${tokens} tokens` : "", timings?.predicted_per_second ? `${timings.predicted_per_second.toFixed(1)} tok/s` : tokens ? `${(tokens / Math.max(seconds, 0.1)).toFixed(1)} tok/s` : "", `${seconds.toFixed(1)}s`].filter(Boolean).join(" · ");
     emit({ type: "stats", text: stats });
-    return { content, reasoning, stats };
+    // This request already includes prior turns and images. Never sum across turns.
+    const contextTokens = usage?.total_tokens || (usage?.prompt_tokens ? usage.prompt_tokens + (tokens ?? 0) : undefined);
+    return { content, reasoning, stats, contextTokens };
   } catch (error) {
     if (signal.aborted) return { content, reasoning, stats: "stopped" };
     (error as Error & { partial?: unknown }).partial = { content, reasoning };

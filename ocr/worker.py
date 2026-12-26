@@ -384,6 +384,21 @@ def _get_lama(device="cpu"):
     return _lama[device]
 
 
+def _smooth_size(n: int, mult: int = 8) -> int:
+    """Round up to a multiple of `mult` whose prime factors are only {2, 3, 5}.
+    On ROCm/rocFFT, large dimensions with big prime factors (e.g. 752 = 16*47)
+    trigger Bluestein's algorithm and allocate multi-GiB temporary workspaces."""
+    v = ((n + mult - 1) // mult) * mult
+    while True:
+        t = v
+        for p in (2, 3, 5):
+            while t % p == 0:
+                t //= p
+        if t == 1:
+            return v
+        v += mult
+
+
 def _lama_run(img, mask, device="cpu"):
     """One LaMa pass. BGR uint8 + uint8 mask (255=erase) -> full BGR result."""
     import cv2
@@ -392,9 +407,11 @@ def _lama_run(img, mask, device="cpu"):
 
     model = _get_lama(device)
     h, w = img.shape[:2]
-    # Native FFT accepts varying dimensions; only the model's stride needs padding.
-    im = cv2.copyMakeBorder(img, 0, (-h) % 8, 0, (-w) % 8, cv2.BORDER_REFLECT)
-    m = cv2.copyMakeBorder(mask, 0, (-h) % 8, 0, (-w) % 8, cv2.BORDER_CONSTANT, value=0)
+    # Use 2/3/5-smooth stride padding on GPU so rocFFT avoids Bluestein workspace blowups.
+    stride = 16 if str(device).startswith("cuda") else 8
+    th, tw = _smooth_size(h, stride), _smooth_size(w, stride)
+    im = cv2.copyMakeBorder(img, 0, th - h, 0, tw - w, cv2.BORDER_REFLECT)
+    m = cv2.copyMakeBorder(mask, 0, th - h, 0, tw - w, cv2.BORDER_CONSTANT, value=0)
     x = np.ascontiguousarray(im[:, :, ::-1].transpose(2, 0, 1))[None].astype(np.float32) / 255.0
     mm = (m > 0).astype(np.float32)[None, None]
     # Spandrel's LaMa.forward pastes the input back outside the mask, which
